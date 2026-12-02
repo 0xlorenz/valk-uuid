@@ -10,7 +10,7 @@ Requires Valk 0.9.1 or newer.
 ## Install
 
 ```
-vman install github.com/zikue/valk-uuid
+vman install github.com/0xlorenz/valk-uuid
 ```
 
 ## Example
