@@ -1,23 +1,63 @@
 use uuid
+use valk.json
+
+class Event {
+    id: uuid.Uuid
+    trace_id: uuid.Ulid
+    parent_id: ?uuid.Uuid
+}
 
 fn main() {
-    // A random id, for when nothing should be readable from it
+    // Simple API: random v4, time-ordered v7, name-based v5, and custom v8
     let random = uuid.v4()
     println("v4: " + random.to_string())
 
-    // A time ordered id, for rows that land next to each other in an index
     let first = uuid.v7()
     let second = uuid.v7()
     println("v7: " + first.to_string())
     println("made at: " + first.unix_ms() + " ms since the epoch")
     println("in order: " + (second > first))
 
-    // The same name always gives the same id
     let derived = uuid.v5(uuid.NAMESPACE_URL, "https://valk-lang.dev")
     println("v5: " + derived.to_string())
 
-    // Reading one back
+    let custom_bytes: [u8 x 16] = {
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10
+    }
+    let custom = uuid.v8(&custom_bytes) ! panic("%{E.message}")
+    println("v8: " + custom.to_string() + " (rfc variant: " + (custom.variant() == uuid.Variant.rfc) + ")")
+
+    // Parsing and binary round-trips
     let parsed = uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8") ! panic("%{E.message}")
-    println("parsed version: " + parsed.version())
-    println("as urn: " + parsed.to_urn())
+    let from_raw = uuid.Uuid.from_bytes(&parsed.bytes) ! panic("%{E.message}")
+    println("parsed version: " + from_raw.version() + ", as urn: " + from_raw.to_urn())
+
+    // ULIDs and binary / JSON serialization
+    let trace = uuid.ulid()
+    let trace_copy = uuid.Ulid.from_bytes(&trace.bytes) ! panic("%{E.message}")
+    println("ulid: " + trace_copy.to_string())
+
+    let ev = Event { id: first, trace_id: trace, parent_id: null }
+    let encoded = json.encode(ev)
+    println("json: " + encoded)
+
+    // High-performance zero-copy API: stack formatting, streaming, and batch generation
+    let buf: [u8 x uuid.UUID_STRING_LENGTH] = @undefined
+    let n = first.to_string_in(&buf) ! panic("%{E.message}")
+    let view: local &[u8] = &buf
+    println("zero-copy formatted (" + n + " bytes): " + view.to_string())
+
+    let stream = ByteBuffer.new(64)
+    trace.to_string_into(stream) ! panic("write failed")
+    println("streamed ulid: " + stream.into_string())
+
+    let batch: [uuid.Uuid x 4] = { uuid.nil()... }
+    uuid.v7_fill(&batch)
+    println("batch[0] < batch[3]: " + (batch[0] < batch[3]))
+
+    // Time-range scan bounds
+    let lo = uuid.v7_min(first.unix_ms()) ! panic("%{E.message}")
+    let hi = uuid.v7_max(first.unix_ms()) ! panic("%{E.message}")
+    println("in range: " + (lo <= first && first <= hi))
 }

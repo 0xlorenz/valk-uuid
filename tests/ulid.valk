@@ -89,11 +89,71 @@ test "ULID parsing and validation" {
     assert(!uuid.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAL"))    // L excluded
     assert(!uuid.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAO"))    // O excluded
     assert(!uuid.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAU"))    // U excluded
+    assert(!uuid.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAi"))    // lowercase i excluded
+    assert(!uuid.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAl"))    // lowercase l excluded
+    assert(!uuid.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAo"))    // lowercase o excluded
+    assert(!uuid.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAu"))    // lowercase u excluded
     assert(!uuid.is_valid_ulid("01ARZ3NDEK-SV4RRFFQ69G5FAV"))    // dash not allowed
 
     let threw = false
     uuid.parse_ulid("80000000000000000000000000") ! {
         assert(E is .syntax)
+        threw = true
+    }
+    assert(threw)
+}
+
+test "ULID from_bytes, explicit timestamps, and range bounds" {
+    let u = uuid.ulid()
+    let b1 = uuid.ulid_from_bytes(&u.bytes) ! { assert(false) return }
+    let b2 = uuid.Ulid.from_bytes(&u.bytes) ! { assert(false) return }
+    assert(b1 == u)
+    assert(b2 == u)
+
+    let short: [u8 x 4] = { 1, 2, 3, 4 }
+    let threw = false
+    uuid.ulid_from_bytes(&short) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    uuid.Ulid.from_bytes(&short) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    let ts: uint = 1469922850259
+    let at = uuid.ulid_at(ts) ! { assert(false) return }
+    let lo = uuid.ulid_min(ts) ! { assert(false) return }
+    let hi = uuid.ulid_max(ts) ! { assert(false) return }
+    let next_lo = uuid.ulid_min(ts + 1) ! { assert(false) return }
+    assert(at.unix_ms() == ts)
+    assert(lo.unix_ms() == ts)
+    assert(hi.unix_ms() == ts)
+    assert(lo <= at)
+    assert(at <= hi)
+    assert(lo < hi)
+    assert(hi < next_lo)
+    assert((uuid.ulid_min(0) ! { assert(false) return }) == uuid.Ulid.nil())
+    assert((uuid.ulid_max(uuid.MAX_UNIX_MS) ! { assert(false) return }) == uuid.Ulid.max())
+
+    threw = false
+    uuid.ulid_at(uuid.MAX_UNIX_MS + 1) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    uuid.ulid_min(uuid.MAX_UNIX_MS + 1) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+    threw = false
+    uuid.ulid_max(uint.$max) ! {
+        assert(E is .length)
         threw = true
     }
     assert(threw)

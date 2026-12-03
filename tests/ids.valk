@@ -194,4 +194,221 @@ test "Nil, max and bytes" {
     }
     assert(threw)
     assert(!uuid.is_valid(""))
+
+    // Static Uuid.from_bytes matches uuid.from_bytes
+    let static_back = uuid.Uuid.from_bytes(&id.bytes) ! { assert(false) return }
+    assert(static_back == id)
+    threw = false
+    uuid.Uuid.from_bytes(&short) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+}
+
+test "String convenience helpers and all RFC namespaces" {
+    let s4 = uuid.v4_string()
+    assert(s4.length == uuid.UUID_STRING_LENGTH)
+    assert(uuid.is_valid(s4))
+    let p4 = uuid.parse(s4) ! { assert(false) return }
+    assert(p4.version() == 4)
+    assert(p4.variant() == uuid.Variant.rfc)
+
+    let s7 = uuid.v7_string()
+    assert(s7.length == uuid.UUID_STRING_LENGTH)
+    assert(uuid.is_valid(s7))
+    let p7 = uuid.parse(s7) ! { assert(false) return }
+    assert(p7.version() == 7)
+    assert(p7.variant() == uuid.Variant.rfc)
+    assert(p7.unix_ms() > 0)
+
+    // Verify all four RFC 9562 namespace constants
+    assert(uuid.NAMESPACE_DNS.to_string() == "6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+    assert(uuid.NAMESPACE_URL.to_string() == "6ba7b811-9dad-11d1-80b4-00c04fd430c8")
+    assert(uuid.NAMESPACE_OID.to_string() == "6ba7b812-9dad-11d1-80b4-00c04fd430c8")
+    assert(uuid.NAMESPACE_X500.to_string() == "6ba7b814-9dad-11d1-80b4-00c04fd430c8")
+
+    // Name-based v5/v3 with OID, X500, empty name, UTF-8 name, and binary bytes
+    let oid_id = uuid.v5(uuid.NAMESPACE_OID, "1.3.6.1.4.1")
+    assert(oid_id.version() == 5)
+    assert(oid_id.variant() == uuid.Variant.rfc)
+    assert(oid_id == uuid.v5_bytes(uuid.NAMESPACE_OID, "1.3.6.1.4.1"))
+
+    let x500_id = uuid.v3(uuid.NAMESPACE_X500, "cn=example,dc=com")
+    assert(x500_id.version() == 3)
+    assert(x500_id.variant() == uuid.Variant.rfc)
+    assert(x500_id == uuid.v3_bytes(uuid.NAMESPACE_X500, "cn=example,dc=com"))
+
+    let empty5 = uuid.v5(uuid.NAMESPACE_DNS, "")
+    assert(empty5.version() == 5)
+    assert(empty5 == uuid.v5_bytes(uuid.NAMESPACE_DNS, ""))
+    let empty3 = uuid.v3(uuid.NAMESPACE_DNS, "")
+    assert(empty3.version() == 3)
+    assert(empty3 == uuid.v3_bytes(uuid.NAMESPACE_DNS, ""))
+
+    let utf8_5 = uuid.v5(uuid.NAMESPACE_URL, "https://example.com/café/🚀")
+    assert(utf8_5.version() == 5)
+    assert(utf8_5 == uuid.v5_bytes(uuid.NAMESPACE_URL, "https://example.com/café/🚀"))
+    let utf8_3 = uuid.v3(uuid.NAMESPACE_URL, "https://example.com/café/🚀")
+    assert(utf8_3.version() == 3)
+    assert(utf8_3 == uuid.v3_bytes(uuid.NAMESPACE_URL, "https://example.com/café/🚀"))
+
+    // Binary name with embedded zero bytes
+    let raw: [u8 x 4] = { 0x00, 0xff, 0x00, 0x42 }
+    let bin5 = uuid.v5_bytes(uuid.NAMESPACE_DNS, &raw)
+    let bin3 = uuid.v3_bytes(uuid.NAMESPACE_DNS, &raw)
+    assert(bin5.version() == 5)
+    assert(bin3.version() == 3)
+    assert(bin5 != empty5)
+    assert(bin3 != empty3)
+}
+
+test "Strict URN and brace mutual exclusion" {
+    let canonical = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+    let compact = "6ba7b8109dad11d180b400c04fd430c8"
+
+    // Combined urn:uuid: + braces must be rejected
+    assert(!uuid.is_valid("urn:uuid:{" + canonical + "}"))
+    assert(!uuid.is_valid("URN:UUID:{" + canonical + "}"))
+    assert(!uuid.is_valid("urn:uuid:{" + compact + "}"))
+    assert(!uuid.is_valid("{urn:uuid:" + canonical + "}"))
+    assert(!uuid.is_valid("{{" + canonical + "}}"))
+    // Non-canonical URN (missing dashes) must be rejected
+    assert(!uuid.is_valid("urn:uuid:" + compact))
+
+    let threw = false
+    uuid.parse("urn:uuid:{" + canonical + "}") ! {
+        assert(E is .syntax)
+        threw = true
+    }
+    assert(threw)
+}
+
+test "Variant inspection and v8 custom UUIDs" {
+    assert(uuid.v4().variant() == uuid.Variant.rfc)
+    assert(uuid.v7().variant() == uuid.Variant.rfc)
+    assert(uuid.v5(uuid.NAMESPACE_DNS, "example.com").variant() == uuid.Variant.rfc)
+    assert(uuid.v3(uuid.NAMESPACE_DNS, "example.com").variant() == uuid.Variant.rfc)
+    assert(uuid.nil().variant() == uuid.Variant.ncs)
+    assert(uuid.max().variant() == uuid.Variant.future)
+
+    // Explicit variant bit patterns per RFC 9562 section 4.1
+    let ncs = uuid.parse("00000000-0000-0000-7fff-000000000000") ! { assert(false) return }
+    assert(ncs.variant() == uuid.Variant.ncs)
+    let rfc_low = uuid.parse("00000000-0000-0000-8000-000000000000") ! { assert(false) return }
+    assert(rfc_low.variant() == uuid.Variant.rfc)
+    let rfc_high = uuid.parse("00000000-0000-0000-bfff-000000000000") ! { assert(false) return }
+    assert(rfc_high.variant() == uuid.Variant.rfc)
+    let ms_low = uuid.parse("00000000-0000-0000-c000-000000000000") ! { assert(false) return }
+    assert(ms_low.variant() == uuid.Variant.microsoft)
+    let ms_high = uuid.parse("00000000-0000-0000-dfff-000000000000") ! { assert(false) return }
+    assert(ms_high.variant() == uuid.Variant.microsoft)
+    let fut = uuid.parse("00000000-0000-0000-e000-000000000000") ! { assert(false) return }
+    assert(fut.variant() == uuid.Variant.future)
+
+    // v8 custom UUID preserves all 122 custom bits while setting version 8 and RFC variant
+    let custom: [u8 x 16] = {
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xff, 0xcd,
+        0xff, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba
+    }
+    let id8 = uuid.v8(&custom) ! { assert(false) return }
+    assert(id8.version() == 8)
+    assert(id8.variant() == uuid.Variant.rfc)
+    assert(id8.bytes[0] == 0x01)
+    assert(id8.bytes[5] == 0xab)
+    assert(id8.bytes[6] == 0x8f)
+    assert(id8.bytes[7] == 0xcd)
+    assert(id8.bytes[8] == 0xbf)
+    assert(id8.bytes[15] == 0xba)
+    assert(id8.unix_ms() == 0)
+
+    let bad: [u8 x 15] = { 0... }
+    let threw = false
+    uuid.v8(&bad) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+}
+
+test "UUIDv7 explicit timestamp, range bounds, and RFC 9562 counter seeding" {
+    let ts: uint = 1700000000123
+    let id = uuid.v7_at(ts) ! { assert(false) return }
+    assert(id.version() == 7)
+    assert(id.variant() == uuid.Variant.rfc)
+    assert(id.unix_ms() == ts)
+
+    let lo = uuid.v7_min(ts) ! { assert(false) return }
+    let hi = uuid.v7_max(ts) ! { assert(false) return }
+    let next_lo = uuid.v7_min(ts + 1) ! { assert(false) return }
+    assert(lo.version() == 7)
+    assert(lo.variant() == uuid.Variant.rfc)
+    assert(lo.unix_ms() == ts)
+    assert(hi.version() == 7)
+    assert(hi.variant() == uuid.Variant.rfc)
+    assert(hi.unix_ms() == ts)
+    assert(lo <= id)
+    assert(id <= hi)
+    assert(lo < hi)
+    assert(hi < next_lo)
+
+    // Epoch 0 and maximum 48-bit timestamp boundaries
+    let z = uuid.v7_min(0) ! { assert(false) return }
+    assert(z.version() == 7)
+    assert(z.unix_ms() == 0)
+    assert(z.to_string() == "00000000-0000-7000-8000-000000000000")
+
+    let max_hi = uuid.v7_max(uuid.MAX_UNIX_MS) ! { assert(false) return }
+    assert(max_hi.version() == 7)
+    assert(max_hi.unix_ms() == uuid.MAX_UNIX_MS)
+    assert(max_hi.to_string() == "ffffffff-ffff-7fff-bfff-ffffffffffff")
+
+    let max_at = uuid.v7_at(uuid.MAX_UNIX_MS) ! { assert(false) return }
+    assert(max_at.unix_ms() == uuid.MAX_UNIX_MS)
+    assert(max_at <= max_hi)
+
+    // Timestamps above 48-bit max must throw .length
+    let threw = false
+    uuid.v7_at(uuid.MAX_UNIX_MS + 1) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    uuid.v7_min(uuid.MAX_UNIX_MS + 1) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    uuid.v7_max(uint.$max) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    // RFC 9562 section 6.2: new-millisecond rand_a counter is seeded with 11 random bits (MSB = 0)
+    // Wait until wall-clock time advances past any milliseconds borrowed by earlier stress tests.
+    let baseline = uuid.v7()
+    while time.unix_ms() <= baseline.unix_ms() {
+        time.sleep_ms(5)
+    }
+    let non_zero_seed = false
+    let msb_clear = true
+    let tries: uint = 0
+    while tries < 8 {
+        let prev = uuid.v7()
+        while time.unix_ms() <= prev.unix_ms() {
+            time.sleep_ms(2)
+        }
+        let fresh = uuid.v7()
+        let rand_a = ((fresh.bytes[6].to(uint) & 0x0f) << 8) | fresh.bytes[7].to(uint)
+        if (rand_a & 0x0800) != 0 : msb_clear = false
+        if rand_a != 0 : non_zero_seed = true
+        tries++
+    }
+    assert(msb_clear)
+    assert(non_zero_seed)
 }

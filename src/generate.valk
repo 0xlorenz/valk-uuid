@@ -11,26 +11,61 @@ global last_counter: uint (0)
 ///
 /// This is the id to use when nothing should be readable from it.
 + fn v4() Uuid {
-    let bytes = crypto.random_bytes(16)
     let id = Uuid.nil()
-    let i: uint = 0
-    while i < 16 {
-        id.bytes[i] = bytes[i]
-        i++
-    }
+    crypto.random_bytes_in(&id.bytes)
     return with_version(id, 4)
 }
 
-/// Returns a time-ordered id: version 7, the millisecond it was made followed by random bits.
+/// Fills `out` with random version 4 UUIDs using chunked OS entropy reads and returns `out.length`.
++ fn v4_fill(out: local mut &[Uuid]) uint {
+    if out.length == 0 : return 0
+    let rand_buf: [u8 x 512] = @undefined
+    let rview: local mut &[u8] = &rand_buf
+    let written: uint = 0
+    while written < out.length {
+        let take = out.length - written
+        if take > 32 : take = 32
+        crypto.random_bytes_in(rview.view(0, take * 16))
+        let j: uint = 0
+        while j < take {
+            let id = Uuid.nil()
+            let base = j * 16
+            let k: uint = 0
+            while k < 16 {
+                id.bytes[k] = rand_buf[base + k]
+                k++
+            }
+            out[written++] = with_version(id, 4)
+            j++
+        }
+    }
+    return written
+}
+
+/// Returns a time-ordered id: version 7, the millisecond it was made followed by a monotonic
+/// 12-bit counter and 62 random bits.
 ///
-/// Two ids made in the same millisecond on one thread still come out in order, which is what
-/// makes these good primary keys: rows land next to each other in the index instead of all over
-/// it, the way version 4 ids do.
+/// On each new millisecond the 12-bit counter is seeded with 11 random bits (MSB cleared,
+/// per RFC 9562 section 6.2), preserving at least 2048 monotonic steps per millisecond while
+/// maintaining 73 bits of distributed collision resistance. Two ids made in the same
+/// millisecond on one thread always come out in order.
 + fn v7() Uuid {
     let now = time.unix_ms()
     let counter: uint = 0
-    // The same millisecond, or the clock went backwards: keep the order rather than the time
-    if now <= last_ms {
+    let rand_b: [u8 x 8] = @undefined
+
+    if now > last_ms {
+        // Seed the 12-bit rand_a counter with 11 random bits (MSB = 0) per RFC 9562 §6.2
+        let rand10: [u8 x 10] = @undefined
+        crypto.random_bytes_in(&rand10)
+        counter = ((rand10[0].to(uint) << 8) | rand10[1].to(uint)) & 0x07ff
+        let i: uint = 0
+        while i < 8 {
+            rand_b[i] = rand10[2 + i]
+            i++
+        }
+    } else {
+        // The same millisecond, or the clock went backwards: keep the order rather than the time
         now = last_ms
         counter = last_counter + 1
         // Twelve bits; a millisecond that runs out of them borrows the next one
@@ -38,29 +73,119 @@ global last_counter: uint (0)
             now++
             counter = 0
         }
+        crypto.random_bytes_in(&rand_b)
     }
     last_ms = now
     last_counter = counter
 
-    let id = Uuid.nil()
-    // 48 bits of milliseconds
-    let shift: uint = 40
-    let i: uint = 0
-    while i < 6 {
-        id.bytes[i] = ((now >> shift) & 0xff).to(u8)
-        shift -= 8
-        i++
+    return build_v7(now, counter, &rand_b, 0)
+}
+
+/// Fills `out` with strictly monotonic version 7 UUIDs using chunked OS entropy reads and
+/// returns `out.length`.
++ fn v7_fill(out: local mut &[Uuid]) uint {
+    if out.length == 0 : return 0
+    let rand_buf: [u8 x 514] = @undefined
+    let rview: local mut &[u8] = &rand_buf
+    let written: uint = 0
+    while written < out.length {
+        let take = out.length - written
+        if take > 64 : take = 64
+        let chunk_ms = time.unix_ms()
+        let need_seed = chunk_ms > last_ms
+        let need = take * 8 + (need_seed ? 2 : 0)
+        crypto.random_bytes_in(rview.view(0, need))
+        let rpos: uint = 0
+        let j: uint = 0
+        while j < take {
+            let ms = last_ms
+            let counter: uint = 0
+            if j == 0 && need_seed {
+                ms = chunk_ms
+                counter = ((rand_buf[0].to(uint) << 8) | rand_buf[1].to(uint)) & 0x07ff
+                rpos = 2
+            } else {
+                counter = last_counter + 1
+                if counter > 0xfff {
+                    ms++
+                    counter = 0
+                }
+            }
+            last_ms = ms
+            last_counter = counter
+            out[written++] = build_v7(ms, counter, &rand_buf, rpos)
+            rpos += 8
+            j++
+        }
     }
-    // 12 bits of counter, then 62 bits of randomness
-    id.bytes[6] = ((counter >> 8) & 0x0f).to(u8)
-    id.bytes[7] = (counter & 0xff).to(u8)
-    let random = crypto.random_bytes(8)
-    i = 8
-    while i < 16 {
-        id.bytes[i] = random[i - 8]
+    return written
+}
+
+/// Returns a version 7 UUID with the explicit Unix millisecond timestamp `unix_ms` and 74 fresh
+/// random bits. Does not alter the per-thread monotonic state used by `v7()`.
+///
+/// Throws `length` if `unix_ms` exceeds the 48-bit maximum (`MAX_UNIX_MS`).
++ fn v7_at(unix_ms: uint) Uuid !Error {
+    if unix_ms > MAX_UNIX_MS {
+        throw .length("timestamp " + unix_ms + " exceeds 48-bit maximum")
+    }
+    let id = Uuid.nil()
+    write_timestamp_48(&id.bytes, unix_ms)
+    let rand10: [u8 x 10] = @undefined
+    crypto.random_bytes_in(&rand10)
+    let i: uint = 0
+    while i < 10 {
+        id.bytes[6 + i] = rand10[i]
         i++
     }
     return with_version(id, 7)
+}
+
+/// Returns the smallest valid RFC 9562 version 7 UUID for `unix_ms` (all random bits zero).
+///
+/// Useful as an inclusive lower bound in database range scans (`id >= v7_min(start)`).
+/// Throws `length` if `unix_ms` exceeds `MAX_UNIX_MS`.
++ fn v7_min(unix_ms: uint) Uuid !Error {
+    if unix_ms > MAX_UNIX_MS {
+        throw .length("timestamp " + unix_ms + " exceeds 48-bit maximum")
+    }
+    let id = Uuid.nil()
+    write_timestamp_48(&id.bytes, unix_ms)
+    id.bytes[6] = 0x70
+    id.bytes[8] = 0x80
+    return id
+}
+
+/// Returns the largest valid RFC 9562 version 7 UUID for `unix_ms` (all random bits set).
+///
+/// Useful as an inclusive upper bound in database range scans (`id <= v7_max(end)`).
+/// Throws `length` if `unix_ms` exceeds `MAX_UNIX_MS`.
++ fn v7_max(unix_ms: uint) Uuid !Error {
+    if unix_ms > MAX_UNIX_MS {
+        throw .length("timestamp " + unix_ms + " exceeds 48-bit maximum")
+    }
+    let id = Uuid { bytes: { 0xff... } }
+    write_timestamp_48(&id.bytes, unix_ms)
+    id.bytes[6] = 0x7f
+    id.bytes[8] = 0xbf
+    return id
+}
+
+/// Returns a custom RFC 9562 version 8 UUID built from 16 caller-supplied bytes.
+///
+/// All 122 custom bits are preserved; only the 4-bit version (8) and 2-bit RFC variant (`10`)
+/// are set. Throws `length` when `bytes` is not exactly 16 bytes.
++ fn v8(bytes: local &[u8]) Uuid !Error {
+    if bytes.length != UUID_BYTES_LENGTH {
+        throw .length("a UUID is 16 bytes, not " + bytes.length)
+    }
+    let id = Uuid.nil()
+    let i: uint = 0
+    while i < 16 {
+        id.bytes[i] = bytes[i]
+        i++
+    }
+    return with_version(id, 8)
 }
 
 /// Returns the id a name has inside a namespace: version 5, the SHA-1 of the two.
@@ -72,6 +197,12 @@ global last_counter: uint (0)
 /// let id = uuid.v5(uuid.NAMESPACE_URL, "https://valk-lang.dev")
 /// ```
 + fn v5(namespace: Uuid, name: String) Uuid {
+    return v5_bytes(namespace, name)
+}
+
+/// Returns a version 5 (SHA-1) UUID derived from `namespace` and raw `name` bytes without
+/// requiring a `String` allocation.
++ fn v5_bytes(namespace: Uuid, name: local &[u8]) Uuid {
     let hasher = crypto.hasher(crypto.HashAlgorithm.sha1)
     hasher.update(&namespace.bytes)
     hasher.update(name)
@@ -91,6 +222,12 @@ global last_counter: uint (0)
 ///
 /// `v5` is the one to use; this is here for ids that were made that way before.
 + fn v3(namespace: Uuid, name: String) Uuid {
+    return v3_bytes(namespace, name)
+}
+
+/// Returns a version 3 (MD5) UUID derived from `namespace` and raw `name` bytes without
+/// requiring a `String` allocation.
++ fn v3_bytes(namespace: Uuid, name: local &[u8]) Uuid {
     let hasher = crypto.hasher(crypto.HashAlgorithm.md5)
     hasher.update(&namespace.bytes)
     hasher.update(name)
@@ -123,6 +260,29 @@ global last_counter: uint (0)
 /// Returns a time-ordered id as text.
 + fn v7_string() String {
     return v7().to_string()
+}
+
+fn write_timestamp_48(bytes: local mut &[u8], unix_ms: uint) {
+    let shift: uint = 40
+    let i: uint = 0
+    while i < 6 {
+        bytes[i] = ((unix_ms >> shift) & 0xff).to(u8)
+        shift -= 8
+        i++
+    }
+}
+
+fn build_v7(unix_ms: uint, counter: uint, rand_buf: local &[u8], rand_offset: uint) Uuid {
+    let id = Uuid.nil()
+    write_timestamp_48(&id.bytes, unix_ms)
+    id.bytes[6] = ((counter >> 8) & 0x0f).to(u8)
+    id.bytes[7] = (counter & 0xff).to(u8)
+    let i: uint = 0
+    while i < 8 {
+        id.bytes[8 + i] = rand_buf[rand_offset + i]
+        i++
+    }
+    return with_version(id, 7)
 }
 
 // The version digit and the two variant bits, which say the id follows the standard. A `Uuid`

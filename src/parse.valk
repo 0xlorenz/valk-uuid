@@ -1,16 +1,17 @@
 /// The namespaces the standard defines for `v5` and `v3`.
-+ global NAMESPACE_DNS: Uuid (parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8") !? Uuid.nil())
++ global NAMESPACE_DNS: Uuid (Uuid { bytes: { 0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8 } })
 /// The namespace for URLs.
-+ global NAMESPACE_URL: Uuid (parse("6ba7b811-9dad-11d1-80b4-00c04fd430c8") !? Uuid.nil())
++ global NAMESPACE_URL: Uuid (Uuid { bytes: { 0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8 } })
 /// The namespace for ISO OIDs.
-+ global NAMESPACE_OID: Uuid (parse("6ba7b812-9dad-11d1-80b4-00c04fd430c8") !? Uuid.nil())
++ global NAMESPACE_OID: Uuid (Uuid { bytes: { 0x6b, 0xa7, 0xb8, 0x12, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8 } })
 /// The namespace for X.500 names.
-+ global NAMESPACE_X500: Uuid (parse("6ba7b814-9dad-11d1-80b4-00c04fd430c8") !? Uuid.nil())
++ global NAMESPACE_X500: Uuid (Uuid { bytes: { 0x6b, 0xa7, 0xb8, 0x14, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8 } })
 
 /// Reads text as a UUID.
 ///
 /// The usual 36 character form is accepted, and so are the 32 digits without dashes, a
-/// `urn:uuid:` in front, and braces around it. Upper and lower case both work.
+/// `urn:uuid:` prefix (canonical 36-character form), and `{...}` braces. Upper and lower
+/// case both work.
 ///
 /// Throws `syntax` when the text is not one of those.
 ///
@@ -18,29 +19,46 @@
 /// let id = uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8") ! panic("%{E.message}")
 /// ```
 + fn parse(text: String) Uuid !Error {
-    let value = text
-    if value.length >= 9 && value.view(0, 9).equals_ignore_ascii_case("urn:uuid:") {
-        value = value.range(9, value.length - 9)
-    }
-    if value.length > 1 && value[0] == '{' && value[value.length - 1] == '}' {
-        value = value.range(1, value.length - 2)
+    return parse_bytes(text) !>
+}
+
+/// Reads raw ASCII bytes as a UUID without allocating a `String`.
+///
+/// Accepts the same formats as `parse`: canonical 36-character hyphenated form, 32 hex
+/// digits without dashes, `urn:uuid:` followed by the 36-character form, or `{...}` braces
+/// around a 36- or 32-character UUID.
+///
+/// Throws `syntax` when the bytes do not represent a valid UUID.
++ fn parse_bytes(bytes: local &[u8]) Uuid !Error {
+    let value = bytes
+    let is_urn = false
+    if value.length >= 9 && value.equals_at_ignore_ascii_case(0, 9, URN_PREFIX) {
+        value = value.view(9, value.length - 9)
+        is_urn = true
+    } else if value.length >= 2 && value[0] == '{' && value[value.length - 1] == '}' {
+        value = value.view(1, value.length - 2)
     }
 
-    // 32 digits, or 36 with the dashes at their usual places
-    let dashes = value.length == 36
-    if !dashes && value.length != 32 : throw .syntax("'" + text + "' is not 32 hex digits, with or without dashes")
+    // Canonical URN requires the 36-character hyphenated form; plain/braced accept 36 or 32
+    let dashes = value.length == UUID_STRING_LENGTH
+    if is_urn {
+        if !dashes : throw .syntax("'" + preview_input(bytes) + "' is not a canonical urn:uuid: UUID")
+    } else {
+        if !dashes && value.length != UUID_HEX_LENGTH : throw .syntax("'" + preview_input(bytes) + "' is not 32 hex digits, with or without dashes")
+    }
 
     let id = Uuid.nil()
     let at: uint = 0
     let i: uint = 0
     while i < value.length {
         if dashes && (i == 8 || i == 13 || i == 18 || i == 23) {
-            if value[i++] != '-' : throw .syntax("'" + text + "' has no dash where one belongs")
+            if value[i++] != '-' : throw .syntax("'" + preview_input(bytes) + "' has no dash where one belongs")
             continue
         }
-        let high = hex_value(value[i++]) ! throw .syntax("'" + text + "' has a character that is not a hex digit")
-        let low = hex_value(value[i++]) ! throw .syntax("'" + text + "' has a character that is not a hex digit")
-        id.bytes[at++] = (high << 4) | low
+        let high = hex_nibble(value[i++])
+        let low = hex_nibble(value[i++])
+        if high < 0 || low < 0 : throw .syntax("'" + preview_input(bytes) + "' has a character that is not a hex digit")
+        id.bytes[at++] = ((high.to(u8)) << 4) | low.to(u8)
     }
     return id
 }
@@ -49,7 +67,7 @@
 ///
 /// Throws `length` when there are not exactly 16 bytes.
 + fn from_bytes(bytes: local &[u8]) Uuid !Error {
-    if bytes.length != 16 : throw .length("a UUID is 16 bytes, not " + bytes.length)
+    if bytes.length != UUID_BYTES_LENGTH : throw .length("a UUID is 16 bytes, not " + bytes.length)
     let id = Uuid.nil()
     let i: uint = 0
     while i < 16 {
@@ -59,15 +77,44 @@
     return id
 }
 
-/// Returns whether text reads as a UUID.
+/// Returns whether text reads as a UUID, without allocating.
 + fn is_valid(text: String) bool {
-    parse(text) ! return false
+    return is_valid_bytes(text)
+}
+
+/// Returns whether `bytes` read as a valid UUID, without allocating.
++ fn is_valid_bytes(bytes: local &[u8]) bool {
+    let value = bytes
+    let is_urn = false
+    if value.length >= 9 && value.equals_at_ignore_ascii_case(0, 9, URN_PREFIX) {
+        value = value.view(9, value.length - 9)
+        is_urn = true
+    } else if value.length >= 2 && value[0] == '{' && value[value.length - 1] == '}' {
+        value = value.view(1, value.length - 2)
+    }
+
+    let dashes = value.length == UUID_STRING_LENGTH
+    if is_urn {
+        if !dashes : return false
+    } else {
+        if !dashes && value.length != UUID_HEX_LENGTH : return false
+    }
+
+    let i: uint = 0
+    while i < value.length {
+        if dashes && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if value[i++] != '-' : return false
+            continue
+        }
+        if hex_nibble(value[i++]) < 0 : return false
+        if hex_nibble(value[i++]) < 0 : return false
+    }
     return true
 }
 
-fn hex_value(ch: u8) u8 !Error {
-    if ch >= '0' && ch <= '9' : return ch - '0'
-    if ch >= 'a' && ch <= 'f' : return ch - 'a' + 10
-    if ch >= 'A' && ch <= 'F' : return ch - 'A' + 10
-    throw .syntax("'" + ch.to_ascii_string() + "' is not a hex digit")
+fn hex_nibble(ch: u8) int {
+    if ch >= '0' && ch <= '9' : return (ch - '0').to(int)
+    if ch >= 'a' && ch <= 'f' : return (ch - 'a' + 10).to(int)
+    if ch >= 'A' && ch <= 'F' : return (ch - 'A' + 10).to(int)
+    return -1
 }

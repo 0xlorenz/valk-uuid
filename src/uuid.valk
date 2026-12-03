@@ -1,4 +1,30 @@
-use valk.crypto
+use valk.io
+
+/// Byte length of a binary UUID (16).
++ value UUID_BYTES_LENGTH (16)
+/// Character length of a canonical hyphenated UUID string (36).
++ value UUID_STRING_LENGTH (36)
+/// Character length of a 32-digit hex UUID string without dashes (32).
++ value UUID_HEX_LENGTH (32)
+/// Character length of a `urn:uuid:...` UUID string (45).
++ value UUID_URN_LENGTH (45)
+/// Maximum 48-bit Unix millisecond timestamp representable in UUIDv7 and ULID (`0xffffffffffff`).
++ value MAX_UNIX_MS (0xffffffffffff)
+
+value HEX_DIGITS ("0123456789abcdef")
+value URN_PREFIX ("urn:uuid:")
+
+/// The layout variant bits of a UUID, per RFC 9562 section 4.1.
++ enum Variant {
+    /// Reserved for NCS backward compatibility (`0xxx`).
+    ncs
+    /// Standard RFC 9562 / RFC 4122 layout (`10xx`).
+    rfc
+    /// Reserved for Microsoft backward compatibility (`110x`).
+    microsoft
+    /// Reserved for future definition (`111x`).
+    future
+}
 
 /// The 16 bytes of a UUID.
 ///
@@ -24,6 +50,13 @@ use valk.crypto
         return SELF { bytes: { 0xff... } }
     }
 
+    /// Reads 16 bytes as a UUID, such as a binary column from a database.
+    ///
+    /// Throws `length` when `bytes` is not exactly 16 bytes.
+    + static fn from_bytes(bytes: local &[u8]) SELF !Error {
+        return from_bytes(bytes) !>
+    }
+
     /// Returns whether every byte is zero.
     + fn is_nil() bool {
         let i: uint = 0
@@ -44,35 +77,122 @@ use valk.crypto
         return true
     }
 
-    /// Returns the version digit: 4 for a random id, 7 for a time-ordered one, 5 for a name
-    /// based one, and 0 for the nil and max ids.
+    /// Returns the version digit: 4 for a random id, 7 for a time-ordered one, 5 or 3 for a
+    /// name-based one, 8 for a custom id, and 0 for the nil and max ids.
     + fn version() uint {
         if this.is_nil() || this.is_max() : return 0
         return (this.bytes[6] >> 4).to(uint)
     }
 
-    /// Returns the id as text: 36 characters, lowercase, with the usual dashes.
-    + fn to_string() String $auto {
-        let out = ByteBuffer.new(36)
+    /// Returns the RFC 9562 layout variant encoded in byte 8.
+    + fn variant() Variant {
+        let b = this.bytes[8]
+        if (b & 0x80) == 0 : return Variant.ncs
+        if (b & 0xc0) == 0x80 : return Variant.rfc
+        if (b & 0xe0) == 0xc0 : return Variant.microsoft
+        return Variant.future
+    }
+
+    /// Writes the canonical 36-character hyphenated UUID into `out` and returns 36.
+    ///
+    /// Throws `length` when `out` has fewer than `UUID_STRING_LENGTH` (36) bytes.
+    + fn to_string_in(out: local mut &[u8]) uint !Error {
+        if out.length < UUID_STRING_LENGTH {
+            throw .length("buffer too small for UUID string: need 36 bytes, got " + out.length)
+        }
+        write_uuid_string(&this.bytes, out)
+        return UUID_STRING_LENGTH
+    }
+
+    /// Writes the 32 lowercase hex digits (without dashes) into `out` and returns 32.
+    ///
+    /// Throws `length` when `out` has fewer than `UUID_HEX_LENGTH` (32) bytes.
+    + fn to_hex_in(out: local mut &[u8]) uint !Error {
+        if out.length < UUID_HEX_LENGTH {
+            throw .length("buffer too small for UUID hex: need 32 bytes, got " + out.length)
+        }
+        write_uuid_hex(&this.bytes, out)
+        return UUID_HEX_LENGTH
+    }
+
+    /// Writes the 45-character `urn:uuid:...` representation into `out` and returns 45.
+    ///
+    /// Throws `length` when `out` has fewer than `UUID_URN_LENGTH` (45) bytes.
+    + fn to_urn_in(out: local mut &[u8]) uint !Error {
+        if out.length < UUID_URN_LENGTH {
+            throw .length("buffer too small for UUID URN: need 45 bytes, got " + out.length)
+        }
+        write_uuid_urn(&this.bytes, out)
+        return UUID_URN_LENGTH
+    }
+
+    /// Copies the 16 raw bytes of the UUID into `out` and returns 16.
+    ///
+    /// Throws `length` when `out` has fewer than `UUID_BYTES_LENGTH` (16) bytes.
+    + fn to_bytes_in(out: local mut &[u8]) uint !Error {
+        if out.length < UUID_BYTES_LENGTH {
+            throw .length("buffer too small for UUID bytes: need 16 bytes, got " + out.length)
+        }
         let i: uint = 0
         while i < 16 {
-            if i == 4 || i == 6 || i == 8 || i == 10 : out.write_byte('-')
-            let byte = this.bytes[i]
-            out.write_byte(hex_digit(byte >> 4))
-            out.write_byte(hex_digit(byte & 0x0f))
+            out[i] = this.bytes[i]
             i++
         }
-        return out.to_string()
+        return UUID_BYTES_LENGTH
+    }
+
+    /// Streams the canonical 36-character hyphenated UUID into `out` without heap allocation.
+    + fn to_string_into(out: io.Writer) uint !io.IoError {
+        let buf: [u8 x UUID_STRING_LENGTH] = @undefined
+        write_uuid_string(&this.bytes, &buf)
+        io.write_all(out, &buf) !>
+        return UUID_STRING_LENGTH
+    }
+
+    /// Streams the 32 lowercase hex digits into `out` without heap allocation.
+    + fn to_hex_into(out: io.Writer) uint !io.IoError {
+        let buf: [u8 x UUID_HEX_LENGTH] = @undefined
+        write_uuid_hex(&this.bytes, &buf)
+        io.write_all(out, &buf) !>
+        return UUID_HEX_LENGTH
+    }
+
+    /// Streams the 45-character `urn:uuid:...` form into `out` without heap allocation.
+    + fn to_urn_into(out: io.Writer) uint !io.IoError {
+        let buf: [u8 x UUID_URN_LENGTH] = @undefined
+        write_uuid_urn(&this.bytes, &buf)
+        io.write_all(out, &buf) !>
+        return UUID_URN_LENGTH
+    }
+
+    /// Streams the 16 raw bytes of the UUID into `out` without heap allocation.
+    + fn to_bytes_into(out: io.Writer) uint !io.IoError {
+        io.write_all(out, &this.bytes) !>
+        return UUID_BYTES_LENGTH
+    }
+
+    /// Returns the id as text: 36 characters, lowercase, with the usual dashes.
+    + fn to_string() String $auto {
+        let buf: [u8 x UUID_STRING_LENGTH] = @undefined
+        write_uuid_string(&this.bytes, &buf)
+        let view: local &[u8] = &buf
+        return view.to_string()
     }
 
     /// Returns the id as 32 hex digits, without the dashes.
     + fn to_hex() String {
-        return crypto.hex_encode(&this.bytes)
+        let buf: [u8 x UUID_HEX_LENGTH] = @undefined
+        write_uuid_hex(&this.bytes, &buf)
+        let view: local &[u8] = &buf
+        return view.to_string()
     }
 
     /// Returns the id as `urn:uuid:...`.
     + fn to_urn() String {
-        return "urn:uuid:" + this.to_string()
+        let buf: [u8 x UUID_URN_LENGTH] = @undefined
+        write_uuid_urn(&this.bytes, &buf)
+        let view: local &[u8] = &buf
+        return view.to_string()
     }
 
     /// Returns the time a version 7 id was made, in milliseconds since the Unix epoch, or 0 for
@@ -144,11 +264,40 @@ use valk.crypto
     /// Reads a `Uuid` from a JSON string, for `valk.json`'s `to_type` and `decode_to`.
     + static fn from_json_value_auto[X](value: X) Uuid !LookupError {
         if !value.is_string : throw .missing
-        return parse(value.string) ! throw .missing
+        return parse_bytes(value.string) ! throw .missing
     }
 }
 
-fn hex_digit(value: u8) u8 {
-    if value < 10 : return '0' + value
-    return 'a' + (value - 10)
+fn write_uuid_string(bytes: local &[u8], out: local mut &[u8]) {
+    let pos: uint = 0
+    let i: uint = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out[pos++] = '-'
+        }
+        let byte = bytes[i]
+        out[pos++] = HEX_DIGITS[(byte >> 4).to(uint)]
+        out[pos++] = HEX_DIGITS[(byte & 0x0f).to(uint)]
+        i++
+    }
+}
+
+fn write_uuid_hex(bytes: local &[u8], out: local mut &[u8]) {
+    let pos: uint = 0
+    let i: uint = 0
+    while i < 16 {
+        let byte = bytes[i]
+        out[pos++] = HEX_DIGITS[(byte >> 4).to(uint)]
+        out[pos++] = HEX_DIGITS[(byte & 0x0f).to(uint)]
+        i++
+    }
+}
+
+fn write_uuid_urn(bytes: local &[u8], out: local mut &[u8]) {
+    let i: uint = 0
+    while i < 9 {
+        out[i] = URN_PREFIX[i]
+        i++
+    }
+    write_uuid_string(bytes, out.view(9, UUID_STRING_LENGTH))
 }

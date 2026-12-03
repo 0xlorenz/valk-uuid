@@ -1,0 +1,294 @@
+use uuid
+use valk.io
+
+// A test Writer that only accepts up to `max_chunk` bytes per write call, to verify io.write_all retry behavior.
+class ShortWriter is io.Writer {
+    + buf: ByteBuffer
+    + max_chunk: uint
+    + fail_after: uint
+    + calls: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.calls++
+        if this.fail_after > 0 && this.calls > this.fail_after : throw .write
+        let take = data.length
+        if take > this.max_chunk : take = this.max_chunk
+        this.buf.write(data.view(0, take))
+        return take
+    }
+}
+
+test "Length constants and zero-copy *_in formatting" {
+    assert(uuid.UUID_BYTES_LENGTH == 16)
+    assert(uuid.UUID_STRING_LENGTH == 36)
+    assert(uuid.UUID_HEX_LENGTH == 32)
+    assert(uuid.UUID_URN_LENGTH == 45)
+    assert(uuid.ULID_BYTES_LENGTH == 16)
+    assert(uuid.ULID_STRING_LENGTH == 26)
+    assert(uuid.MAX_UNIX_MS == 0xffffffffffff)
+
+    let id = uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8") ! { assert(false) return }
+
+    // Exact-size buffers
+    let str_buf: [u8 x uuid.UUID_STRING_LENGTH] = { 0... }
+    let n = id.to_string_in(&str_buf) ! { assert(false) return }
+    assert(n == 36)
+    let str_view: local &[u8] = &str_buf
+    assert(str_view.to_string() == id.to_string())
+
+    let hex_buf: [u8 x uuid.UUID_HEX_LENGTH] = { 0... }
+    n = id.to_hex_in(&hex_buf) ! { assert(false) return }
+    assert(n == 32)
+    let hex_view: local &[u8] = &hex_buf
+    assert(hex_view.to_string() == id.to_hex())
+
+    let urn_buf: [u8 x uuid.UUID_URN_LENGTH] = { 0... }
+    n = id.to_urn_in(&urn_buf) ! { assert(false) return }
+    assert(n == 45)
+    let urn_view: local &[u8] = &urn_buf
+    assert(urn_view.to_string() == id.to_urn())
+
+    let raw_buf: [u8 x uuid.UUID_BYTES_LENGTH] = { 0... }
+    n = id.to_bytes_in(&raw_buf) ! { assert(false) return }
+    assert(n == 16)
+    assert((uuid.from_bytes(&raw_buf) ! { assert(false) return }) == id)
+
+    // Oversized buffer leaves tail untouched
+    let big: [u8 x 64] = { 0xaa... }
+    n = id.to_string_in(&big) ! { assert(false) return }
+    assert(n == 36)
+    let big_view: local &[u8] = &big
+    assert(big_view.view(0, 36).to_string() == id.to_string())
+    assert(big[36] == 0xaa)
+    assert(big[63] == 0xaa)
+
+    // Undersized buffers throw .length without mutating buffer
+    let short35: [u8 x 35] = { 0x55... }
+    let threw = false
+    id.to_string_in(&short35) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+    assert(short35[0] == 0x55)
+
+    let short31: [u8 x 31] = { 0x55... }
+    threw = false
+    id.to_hex_in(&short31) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    let short44: [u8 x 44] = { 0x55... }
+    threw = false
+    id.to_urn_in(&short44) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    let short15: [u8 x 15] = { 0x55... }
+    threw = false
+    id.to_bytes_in(&short15) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    // ULID *_in methods
+    let u = uuid.parse_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV") ! { assert(false) return }
+    let ustr_buf: [u8 x uuid.ULID_STRING_LENGTH] = { 0... }
+    n = u.to_string_in(&ustr_buf) ! { assert(false) return }
+    assert(n == 26)
+    let ustr_view: local &[u8] = &ustr_buf
+    assert(ustr_view.to_string() == u.to_string())
+
+    let uraw_buf: [u8 x uuid.ULID_BYTES_LENGTH] = { 0... }
+    n = u.to_bytes_in(&uraw_buf) ! { assert(false) return }
+    assert(n == 16)
+    assert((uuid.ulid_from_bytes(&uraw_buf) ! { assert(false) return }) == u)
+
+    let short25: [u8 x 25] = { 0x55... }
+    threw = false
+    u.to_string_in(&short25) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    u.to_bytes_in(&short15) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+}
+
+test "Streaming *_into formatting with ByteBuffer and short-write Writer" {
+    let id = uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8") ! { assert(false) return }
+    let u = uuid.parse_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV") ! { assert(false) return }
+
+    // Direct ByteBuffer streaming
+    let bb = ByteBuffer.new(128)
+    assert((id.to_string_into(bb) ! { assert(false) return }) == 36)
+    assert(bb.to_string() == id.to_string())
+
+    bb.clear()
+    assert((id.to_hex_into(bb) ! { assert(false) return }) == 32)
+    assert(bb.to_string() == id.to_hex())
+
+    bb.clear()
+    assert((id.to_urn_into(bb) ! { assert(false) return }) == 45)
+    assert(bb.to_string() == id.to_urn())
+
+    bb.clear()
+    assert((id.to_bytes_into(bb) ! { assert(false) return }) == 16)
+    assert((uuid.from_bytes(bb) ! { assert(false) return }) == id)
+
+    bb.clear()
+    assert((u.to_string_into(bb) ! { assert(false) return }) == 26)
+    assert(bb.to_string() == u.to_string())
+
+    bb.clear()
+    assert((u.to_bytes_into(bb) ! { assert(false) return }) == 16)
+    assert((uuid.ulid_from_bytes(bb) ! { assert(false) return }) == u)
+
+    // Short-write Writer (writes 5 bytes per call)
+    let sw = ShortWriter { buf: ByteBuffer.new(64), max_chunk: 5, fail_after: 0 }
+    assert((id.to_urn_into(sw) ! { assert(false) return }) == 45)
+    assert(sw.buf.to_string() == id.to_urn())
+    assert(sw.calls == 9)
+
+    let sw_u = ShortWriter { buf: ByteBuffer.new(64), max_chunk: 7, fail_after: 0 }
+    assert((u.to_string_into(sw_u) ! { assert(false) return }) == 26)
+    assert(sw_u.buf.to_string() == u.to_string())
+    assert(sw_u.calls == 4)
+
+    // Failing Writer propagates IoError
+    let fw = ShortWriter { buf: ByteBuffer.new(64), max_chunk: 10, fail_after: 2 }
+    let threw = false
+    id.to_string_into(fw) ! {
+        assert(E == .write)
+        threw = true
+    }
+    assert(threw)
+}
+
+test "Zero-copy parse_bytes and is_valid_bytes for UUID and ULID" {
+    let bb = ByteBuffer.new(64)
+    bb.write("prefix:")
+    bb.write("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+    bb.write(":suffix")
+    let slice = bb.view(7, 36)
+    assert(uuid.is_valid_bytes(slice))
+    let id = uuid.parse_bytes(slice) ! { assert(false) return }
+    assert(id == uuid.NAMESPACE_DNS)
+
+    // Braced and URN slices
+    let urn_bb = ByteBuffer.new(64)
+    urn_bb.write("URN:UUID:6BA7B810-9DAD-11D1-80B4-00C04FD430C8")
+    assert(uuid.is_valid_bytes(urn_bb))
+    assert((uuid.parse_bytes(urn_bb) ! { assert(false) return }) == uuid.NAMESPACE_DNS)
+
+    let bad_bb = ByteBuffer.new(64)
+    bad_bb.write("urn:uuid:{6ba7b810-9dad-11d1-80b4-00c04fd430c8}")
+    assert(!uuid.is_valid_bytes(bad_bb))
+
+    // ULID slice
+    let ubb = ByteBuffer.new(64)
+    ubb.write("id=01arz3ndektsv4rrffq69g5fav!")
+    let uslice = ubb.view(3, 26)
+    assert(uuid.is_valid_ulid_bytes(uslice))
+    let u = uuid.parse_ulid_bytes(uslice) ! { assert(false) return }
+    assert(u.to_string() == "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    assert(!uuid.is_valid_ulid_bytes(ubb.view(3, 27)))
+}
+
+test "Bounded error messages on oversized untrusted input" {
+    let huge = ByteBuffer.new(4096)
+    let i: uint = 0
+    while i < 4096 {
+        huge.write_byte('x')
+        i++
+    }
+    let big_str = huge.into_string()
+
+    assert(!uuid.is_valid(big_str))
+    assert(!uuid.is_valid_bytes(big_str))
+    assert(!uuid.is_valid_ulid(big_str))
+    assert(!uuid.is_valid_ulid_bytes(big_str))
+
+    let threw = false
+    uuid.parse(big_str) ! {
+        assert(E is .syntax)
+        assert(E.message.length < 160)
+        assert(E.message.contains("..."))
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    uuid.parse_ulid(big_str) ! {
+        assert(E is .syntax)
+        assert(E.message.length < 160)
+        assert(E.message.contains("..."))
+        threw = true
+    }
+    assert(threw)
+}
+
+test "Batch fill APIs (v4_fill, v7_fill, ulid_fill)" {
+    // Empty slices return 0
+    let empty_uuids = [uuid.Uuid]{}
+    assert(uuid.v4_fill(empty_uuids) == 0)
+    assert(uuid.v7_fill(empty_uuids) == 0)
+    let empty_ulids = [uuid.Ulid]{}
+    assert(uuid.ulid_fill(empty_ulids) == 0)
+
+    // v4_fill across multiple 32-ID entropy chunks
+    let v4_buf = [uuid.Uuid]{ uuid.nil() x 100 }
+    assert(uuid.v4_fill(v4_buf) == 100)
+    let v4_seen: HashMap[uuid.Uuid, bool] = .{}
+    let i: uint = 0
+    while i < 100 {
+        let id = v4_buf[i]
+        assert(id.version() == 4)
+        assert(id.variant() == uuid.Variant.rfc)
+        v4_seen.set(id, true)
+        i++
+    }
+    assert(v4_seen.length == 100)
+
+    // v7_fill across > 4096 IDs (multiple chunks + counter rollover) stays strictly monotonic
+    let before_v7 = uuid.v7()
+    let v7_buf = [uuid.Uuid]{ uuid.nil() x 5000 }
+    assert(uuid.v7_fill(v7_buf) == 5000)
+    let after_v7 = uuid.v7()
+    assert(v7_buf[0] > before_v7)
+    assert(after_v7 > v7_buf[4999])
+    let ordered = true
+    i = 0
+    while i < 5000 {
+        let cur = v7_buf[i]
+        if cur.version() != 7 || cur.variant() != uuid.Variant.rfc : ordered = false
+        if i > 0 && !(cur > v7_buf[i - 1]) : ordered = false
+        i++
+    }
+    assert(ordered)
+
+    // ulid_fill across multiple chunks stays strictly monotonic and matches string order
+    let before_u = uuid.ulid()
+    let ulid_buf = [uuid.Ulid]{ uuid.Ulid.nil() x 2000 }
+    assert(uuid.ulid_fill(ulid_buf) == 2000)
+    let after_u = uuid.ulid()
+    assert(ulid_buf[0] > before_u)
+    assert(after_u > ulid_buf[1999])
+    let u_ordered = true
+    i = 1
+    while i < 2000 {
+        if !(ulid_buf[i] > ulid_buf[i - 1]) : u_ordered = false
+        i++
+    }
+    assert(u_ordered)
+}

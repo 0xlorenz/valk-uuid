@@ -1,7 +1,7 @@
-/// Thrown when text or bytes cannot be read as a UUID or ULID.
+/// Thrown when text, bytes, buffers, or timestamps are invalid for a UUID or ULID operation.
 ///
-/// - `syntax(message)`: not a valid UUID (32 hex digits, with or without dashes, or `urn:uuid:`) or ULID (26 Crockford Base32 characters).
-/// - `length(message)`: `from_bytes` got other than 16 bytes.
+/// - `syntax(message)`: not a valid UUID (32 hex digits, with or without dashes, `urn:uuid:`, or `{...}`) or ULID (26 Crockford Base32 characters).
+/// - `length(message)`: wrong byte count (`from_bytes`, `ulid_from_bytes`, `v8`), destination buffer too small (`*_in`), or timestamp exceeding the 48-bit maximum (`v7_at`, `ulid_at`, and range helpers).
 + union Error {
     syntax(String)
     length(String)
@@ -16,4 +16,23 @@
     + fn to_string() String $auto {
         return this.message
     }
+}
+
+value ERROR_PREVIEW_LIMIT (64)
+
+// Formats an untrusted byte slice for inclusion in error messages, capping output length
+// so arbitrarily large inputs cannot cause unbounded memory or log amplification.
+fn preview_input(bytes: local &[u8]) String {
+    if bytes.length <= ERROR_PREVIEW_LIMIT : return bytes.to_string()
+    let buf: [u8 x 67] = @undefined
+    let i: uint = 0
+    while i < ERROR_PREVIEW_LIMIT {
+        buf[i] = bytes[i]
+        i++
+    }
+    buf[64] = '.'
+    buf[65] = '.'
+    buf[66] = '.'
+    let view: local &[u8] = &buf
+    return view.to_string()
 }
