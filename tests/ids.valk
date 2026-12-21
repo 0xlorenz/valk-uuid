@@ -46,8 +46,8 @@ test "Time ordered ids" {
     let ordered = true
     let n: uint = 1
     while n < ids.length {
-        let previous = ids.get(n - 1) !? uuid.Uuid.nil()
-        let current = ids.get(n) !? uuid.Uuid.nil()
+        let previous = ids.get(n - 1) ! uuid.Uuid.nil()
+        let current = ids.get(n) ! uuid.Uuid.nil()
         if !(current > previous) : ordered = false
         n++
     }
@@ -132,7 +132,7 @@ test "Ids as values" {
     // And they work as map keys
     let names: HashMap[uuid.Uuid, String] = .{}
     names.set(id, "ada")
-    assert((names.get(id) !? "") == "ada")
+    assert((names.get(id) ! "") == "ada")
     assert(!names.has(uuid.v4()))
 }
 
