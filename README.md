@@ -184,3 +184,7 @@ allocations.
 
 `make test` runs the suite, `make example` runs the example, `make lint` checks the sources and
 `make docs` regenerates the API documentation.
+
+## License
+
+[MIT](LICENSE).
