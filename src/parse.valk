@@ -7,18 +7,17 @@
 /// The namespace for X.500 names.
 + global NAMESPACE_X500: Uuid (Uuid { bytes: { 0x6b, 0xa7, 0xb8, 0x14, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8 } })
 
-/// Reads text as a UUID.
+/// Reads text or raw ASCII bytes as a UUID.
 ///
-/// The usual 36 character form is accepted, and so are the 32 digits without dashes, a
-/// `urn:uuid:` prefix (canonical 36-character form), and `{...}` braces. Upper and lower
-/// case both work.
+/// Accepts the canonical 36-character form, 32 hex digits without dashes, a `urn:uuid:` prefix
+/// (canonical 36-character form), and `{...}` braces. Upper and lower case both work.
 ///
-/// Throws `syntax` when the text is not one of those.
+/// Throws `syntax` when the input is not one of those.
 ///
 /// ```valk
 /// let id = uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8") ! panic("%{E.message}")
 /// ```
-+ fn parse(text: String) Uuid !Error {
++ fn parse(text: local &[u8]) Uuid !Error {
     return parse_bytes(text) !>
 }
 
@@ -47,6 +46,7 @@
         if !dashes && value.length != UUID_HEX_LENGTH : throw .syntax("'" + preview_input(bytes) + "' is not 32 hex digits, with or without dashes")
     }
 
+    ensure_decode_tables()
     let id = Uuid.nil()
     let at: uint = 0
     let i: uint = 0
@@ -55,11 +55,49 @@
             if value[i++] != '-' : throw .syntax("'" + preview_input(bytes) + "' has no dash where one belongs")
             continue
         }
-        let high = hex_nibble(value[i++])
-        let low = hex_nibble(value[i++])
-        if high < 0 || low < 0 : throw .syntax("'" + preview_input(bytes) + "' has a character that is not a hex digit")
-        id.bytes[at++] = ((high.to(u8)) << 4) | low.to(u8)
+        let high = HEX_DECODE[value[i++].to(uint)]
+        let low = HEX_DECODE[value[i++].to(uint)]
+        if ((high | low) & 0x80) != 0 : throw .syntax("'" + preview_input(bytes) + "' has a character that is not a hex digit")
+        id.bytes[at++] = (high << 4) | low
     }
+    return id
+}
+
+/// Decodes a 22-character unpadded Base64URL UUID without allocating a `String`.
+///
+/// Throws `syntax` when the length is not 22, any character is outside the Base64URL alphabet,
+/// or the trailing unused 4 bits are non-zero.
++ fn parse_base64(bytes: local &[u8]) Uuid !Error {
+    if bytes.length != UUID_BASE64_LENGTH {
+        throw .syntax("'" + preview_input(bytes) + "' is not a 22-character Base64URL UUID")
+    }
+    ensure_decode_tables()
+    let id = Uuid.nil()
+    let t: uint = 0
+    while t < 5 {
+        let ci = t * 4
+        let bi = t * 3
+        let c0 = BASE64URL_DECODE[bytes[ci].to(uint)]
+        let c1 = BASE64URL_DECODE[bytes[ci + 1].to(uint)]
+        let c2 = BASE64URL_DECODE[bytes[ci + 2].to(uint)]
+        let c3 = BASE64URL_DECODE[bytes[ci + 3].to(uint)]
+        if ((c0 | c1 | c2 | c3) & 0x80) != 0 {
+            throw .syntax("'" + preview_input(bytes) + "' has a character that is not valid Base64URL")
+        }
+        id.bytes[bi] = (c0 << 2) | (c1 >> 4)
+        id.bytes[bi + 1] = ((c1 & 0x0f) << 4) | (c2 >> 2)
+        id.bytes[bi + 2] = ((c2 & 0x03) << 6) | c3
+        t++
+    }
+    let c20 = BASE64URL_DECODE[bytes[20].to(uint)]
+    let c21 = BASE64URL_DECODE[bytes[21].to(uint)]
+    if ((c20 | c21) & 0x80) != 0 {
+        throw .syntax("'" + preview_input(bytes) + "' has a character that is not valid Base64URL")
+    }
+    if (c21 & 0x0f) != 0 {
+        throw .syntax("'" + preview_input(bytes) + "' has non-zero trailing Base64URL bits")
+    }
+    id.bytes[15] = (c20 << 2) | (c21 >> 4)
     return id
 }
 
@@ -77,8 +115,26 @@
     return id
 }
 
-/// Returns whether text reads as a UUID, without allocating.
-+ fn is_valid(text: String) bool {
+/// Reads 16 bytes in Microsoft mixed-endian GUID layout as a UUID.
+///
+/// Throws `length` when there are not exactly 16 bytes.
++ fn from_bytes_le(bytes: local &[u8]) Uuid !Error {
+    if bytes.length != UUID_BYTES_LENGTH : throw .length("a UUID is 16 bytes, not " + bytes.length)
+    let id = Uuid.nil()
+    write_bytes_le(bytes, &id.bytes)
+    return id
+}
+
+/// Builds a UUID from a big-endian `(high, low)` pair of 64-bit unsigned integers.
++ fn from_u64_pair(high: u64, low: u64) Uuid {
+    let id = Uuid.nil()
+    write_u64_be_into(&id.bytes, 0, high)
+    write_u64_be_into(&id.bytes, 8, low)
+    return id
+}
+
+/// Returns whether text or raw ASCII bytes read as a UUID, without allocating.
++ fn is_valid(text: local &[u8]) bool {
     return is_valid_bytes(text)
 }
 
@@ -100,21 +156,27 @@
         if !dashes && value.length != UUID_HEX_LENGTH : return false
     }
 
+    ensure_decode_tables()
     let i: uint = 0
     while i < value.length {
         if dashes && (i == 8 || i == 13 || i == 18 || i == 23) {
             if value[i++] != '-' : return false
             continue
         }
-        if hex_nibble(value[i++]) < 0 : return false
-        if hex_nibble(value[i++]) < 0 : return false
+        let high = HEX_DECODE[value[i++].to(uint)]
+        let low = HEX_DECODE[value[i++].to(uint)]
+        if ((high | low) & 0x80) != 0 : return false
     }
     return true
 }
 
-fn hex_nibble(ch: u8) int {
-    if ch >= '0' && ch <= '9' : return (ch - '0').to(int)
-    if ch >= 'a' && ch <= 'f' : return (ch - 'a' + 10).to(int)
-    if ch >= 'A' && ch <= 'F' : return (ch - 'A' + 10).to(int)
-    return -1
+fn write_u64_be_into(out: local mut &[u8], offset: uint, v: u64) {
+    out[offset] = ((v >> 56) & 0xff).to(u8)
+    out[offset + 1] = ((v >> 48) & 0xff).to(u8)
+    out[offset + 2] = ((v >> 40) & 0xff).to(u8)
+    out[offset + 3] = ((v >> 32) & 0xff).to(u8)
+    out[offset + 4] = ((v >> 24) & 0xff).to(u8)
+    out[offset + 5] = ((v >> 16) & 0xff).to(u8)
+    out[offset + 6] = ((v >> 8) & 0xff).to(u8)
+    out[offset + 7] = (v & 0xff).to(u8)
 }

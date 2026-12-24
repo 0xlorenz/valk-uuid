@@ -1,0 +1,226 @@
+use uuid
+
+fn take_v7_from(gen: uuid.V7Generator, ts: uint) uuid.Uuid !uuid.Error {
+    return gen.next_at(ts) !>
+}
+
+fn take_ulid_from(gen: uuid.UlidGenerator, ts: uint) uuid.Ulid !uuid.Error {
+    return gen.next_at(ts) !>
+}
+
+test "V7Generator custom clock, monotonicity, overflow modes, reset, and fill" {
+    let gen = uuid.V7Generator.new()
+
+    // Epoch 0 works cleanly on fresh generator
+    let z0 = gen.next_at(0) ! { assert(false) return }
+    let z1 = gen.next_at(0) ! { assert(false) return }
+    assert(z0.version() == 7 && z0.unix_ms() == 0)
+    assert(z1 > z0 && z1.unix_ms() == 0)
+
+    // Passing generator to helper mutates shared handle (reference semantics)
+    let ts: uint = 1700000000000
+    let a = take_v7_from(gen, ts) ! { assert(false) return }
+    let b = take_v7_from(gen, ts) ! { assert(false) return }
+    assert(a.unix_ms() == ts && b.unix_ms() == ts && b > a)
+
+    // Clock regression preserves strict order
+    let regressed = gen.next_at(ts - 5000) ! { assert(false) return }
+    assert(regressed > b)
+    assert(regressed.unix_ms() == ts)
+
+    // Borrow mode: exceeding 12-bit counter advances timestamp by 1 ms
+    gen.seed(ts, 0xfff) ! { assert(false) return }
+    let borrowed = gen.next_at(ts) ! { assert(false) return }
+    assert(borrowed.unix_ms() == ts + 1)
+    let rand_a = ((borrowed.bytes[6].to(uint) & 0x0f) << 8) | borrowed.bytes[7].to(uint)
+    assert(rand_a == 0)
+
+    // Borrow mode at MAX_UNIX_MS throws .overflow
+    gen.seed(uuid.MAX_UNIX_MS, 0xfff) ! { assert(false) return }
+    let threw = false
+    gen.next_at(uuid.MAX_UNIX_MS) ! {
+        assert(E is .overflow)
+        threw = true
+    }
+    assert(threw)
+
+    // Reset allows starting fresh at an earlier timestamp
+    gen.reset()
+    let fresh = gen.next_at(1000) ! { assert(false) return }
+    assert(fresh.unix_ms() == 1000)
+
+    // OverflowMode.error throws .overflow instead of borrowing, without corrupting state
+    let strict = uuid.V7Generator.new(uuid.OverflowMode.error)
+    strict.seed(ts, 0xfff) ! { assert(false) return }
+    threw = false
+    strict.next_at(ts) ! {
+        assert(E is .overflow)
+        threw = true
+    }
+    assert(threw)
+    // Retry at same ms still overflows; advancing ms succeeds
+    threw = false
+    strict.next_at(ts) ! {
+        assert(E is .overflow)
+        threw = true
+    }
+    assert(threw)
+    let recovered = strict.next_at(ts + 1) ! { assert(false) return }
+    assert(recovered.unix_ms() == ts + 1)
+
+    // Batch fill_at and fill
+    let batch = [uuid.Uuid]{ uuid.nil() x 5000 }
+    let bg = uuid.V7Generator.new()
+    assert((bg.fill_at(batch, ts) ! { assert(false) return }) == 5000)
+    let i: uint = 1
+    let ordered = true
+    while i < 5000 {
+        if !(batch[i] > batch[i - 1]) || batch[i].version() != 7 : ordered = false
+        i++
+    }
+    assert(ordered)
+    assert(batch[0].unix_ms() == ts)
+    assert(batch[4999].unix_ms() > ts)
+
+    let live = [uuid.Uuid]{ uuid.nil() x 16 }
+    assert((bg.fill(live) ! { assert(false) return }) == 16)
+    assert(live[15] > live[0])
+    let empty = [uuid.Uuid]{}
+    assert((bg.fill(empty) ! { assert(false) return }) == 0)
+
+    // Validation errors
+    threw = false
+    bg.next_at(uuid.MAX_UNIX_MS + 1) ! { assert(E is .length) threw = true }
+    assert(threw)
+    threw = false
+    bg.seed(uuid.MAX_UNIX_MS + 1, 0) ! { assert(E is .length) threw = true }
+    assert(threw)
+    threw = false
+    bg.seed(ts, 0x1000) ! { assert(E is .length) threw = true }
+    assert(threw)
+}
+
+test "UlidGenerator custom clock, monotonicity, overflow modes, reset, and fill" {
+    let gen = uuid.UlidGenerator.new()
+
+    // Epoch 0 works cleanly on fresh generator
+    let z0 = gen.next_at(0) ! { assert(false) return }
+    let z1 = gen.next_at(0) ! { assert(false) return }
+    assert(z0.unix_ms() == 0 && z1.unix_ms() == 0 && z1 > z0)
+
+    // Reference semantics across helper call
+    let ts: uint = 1700000000000
+    let a = take_ulid_from(gen, ts) ! { assert(false) return }
+    let b = take_ulid_from(gen, ts) ! { assert(false) return }
+    assert(a.unix_ms() == ts && b.unix_ms() == ts && b > a)
+
+    // Clock regression stays monotonic
+    let regressed = gen.next_at(ts - 1000) ! { assert(false) return }
+    assert(regressed > b && regressed.unix_ms() == ts)
+
+    // Borrow mode: 80-bit entropy carry-out borrows next ms
+    let max_rand: [u8 x 10] = { 0xff... }
+    gen.seed(ts, &max_rand) ! { assert(false) return }
+    let borrowed = gen.next_at(ts) ! { assert(false) return }
+    assert(borrowed.unix_ms() == ts + 1)
+    assert(borrowed == (uuid.ulid_min(ts + 1) ! { assert(false) return }))
+
+    // Borrow mode at MAX_UNIX_MS throws .overflow
+    gen.seed(uuid.MAX_UNIX_MS, &max_rand) ! { assert(false) return }
+    let threw = false
+    gen.next_at(uuid.MAX_UNIX_MS) ! {
+        assert(E is .overflow)
+        threw = true
+    }
+    assert(threw)
+
+    // Reset allows starting fresh at earlier timestamp
+    gen.reset()
+    let fresh = gen.next_at(500) ! { assert(false) return }
+    assert(fresh.unix_ms() == 500)
+
+    // OverflowMode.error throws .overflow and preserves state
+    let strict = uuid.UlidGenerator.new(uuid.OverflowMode.error)
+    strict.seed(ts, &max_rand) ! { assert(false) return }
+    threw = false
+    strict.next_at(ts) ! {
+        assert(E is .overflow)
+        threw = true
+    }
+    assert(threw)
+    // Retry at same ms still throws .overflow; next ms recovers
+    threw = false
+    strict.next_at(ts) ! {
+        assert(E is .overflow)
+        threw = true
+    }
+    assert(threw)
+    let recovered = strict.next_at(ts + 1) ! { assert(false) return }
+    assert(recovered.unix_ms() == ts + 1)
+
+    // Batch fill_at and fill
+    let batch = [uuid.Ulid]{ uuid.Ulid.nil() x 200 }
+    let bg = uuid.UlidGenerator.new()
+    assert((bg.fill_at(batch, ts) ! { assert(false) return }) == 200)
+    let i: uint = 1
+    let ordered = true
+    while i < 200 {
+        if !(batch[i] > batch[i - 1]) || batch[i].unix_ms() != ts : ordered = false
+        i++
+    }
+    assert(ordered)
+
+    let live = [uuid.Ulid]{ uuid.Ulid.nil() x 16 }
+    assert((bg.fill(live) ! { assert(false) return }) == 16)
+    assert(live[15] > live[0])
+    let empty = [uuid.Ulid]{}
+    assert((bg.fill(empty) ! { assert(false) return }) == 0)
+
+    // Validation errors
+    let short_seed: [u8 x 9] = { 0... }
+    threw = false
+    bg.seed(ts, &short_seed) ! { assert(E is .length) threw = true }
+    assert(threw)
+    threw = false
+    bg.seed(uuid.MAX_UNIX_MS + 1, &max_rand) ! { assert(E is .length) threw = true }
+    assert(threw)
+}
+
+test "ULID Crockford Base32 I/L/O tolerance mode" {
+    let canonical = uuid.parse_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV") ! { assert(false) return }
+
+    // Tolerant mode maps O/o -> 0 and I/i/L/l -> 1
+    let aliased_upper = "OIARZ3NDEKTSV4RRFFQ69G5FAV"
+    let aliased_lower = "olarz3ndektsv4rrffq69g5fav"
+    let aliased_mixed = "oLARZ3NDEKTSV4RRFFQ69G5FAV"
+    let aliased_i = "0iARZ3NDEKTSV4RRFFQ69G5FAV"
+
+    // Strict mode (default) rejects all aliases
+    assert(!uuid.is_valid_ulid(aliased_upper))
+    assert(!uuid.is_valid_ulid(aliased_lower))
+    assert(!uuid.is_valid_ulid(aliased_mixed))
+    assert(!uuid.is_valid_ulid(aliased_i))
+
+    // Tolerant mode accepts and decodes to identical ULID
+    assert(uuid.is_valid_ulid(aliased_upper, true))
+    assert(uuid.is_valid_ulid(aliased_lower, true))
+    assert(uuid.is_valid_ulid_bytes(aliased_mixed, true))
+    assert(uuid.is_valid_ulid_bytes(aliased_i, true))
+
+    assert((uuid.parse_ulid(aliased_upper, true) ! { assert(false) return }) == canonical)
+    assert((uuid.parse_ulid(aliased_lower, true) ! { assert(false) return }) == canonical)
+    assert((uuid.parse_ulid_bytes(aliased_mixed, true) ! { assert(false) return }) == canonical)
+    assert((uuid.Ulid.parse(aliased_i, true) ! { assert(false) return }) == canonical)
+
+    // U/u and 128-bit overflow are still rejected even in tolerant mode
+    assert(!uuid.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAU", true))
+    assert(!uuid.is_valid_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAu", true))
+    assert(!uuid.is_valid_ulid("80000000000000000000000000", true))
+
+    let threw = false
+    uuid.parse_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAU", true) ! {
+        assert(E is .syntax)
+        threw = true
+    }
+    assert(threw)
+}

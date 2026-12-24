@@ -1,0 +1,225 @@
+use valk.crypto
+use valk.time
+
+/// Byte length of a UUIDv1 / UUIDv6 node identifier (6).
++ value UUID_NODE_LENGTH (6)
+/// Maximum 60-bit Gregorian 100-nanosecond timestamp for UUIDv1 and UUIDv6 (`0x0fffffffffffffff`).
++ value MAX_GREGORIAN_TICKS (0x0fffffffffffffff)
+
+// 100-nanosecond intervals between 1582-10-15T00:00:00Z and 1970-01-01T00:00:00Z
+value GREGORIAN_EPOCH_OFFSET (122192928000000000)
+
+global greg_initialized: bool (false)
+global greg_last_ticks: uint (0)
+global greg_clock_seq: u16 (0)
+global greg_node: [u8 x 6] ({ 0... })
+
+/// Returns a Gregorian time-based UUID: version 1 (RFC 9562 section 5.1).
+///
+/// Uses a per-thread random 48-bit multicast node identifier (RFC 9562 section 6.10) and a
+/// monotonic 60-bit 100-nanosecond Gregorian clock.
++ fn v1() Uuid {
+    let ticks, seq = next_gregorian_state()
+    return build_v1(ticks, seq, &greg_node)
+}
+
+/// Returns a new version 1 UUID as its canonical 36-character string.
++ fn v1_string() String {
+    return v1().to_string()
+}
+
+/// Returns a version 1 UUID using the caller-supplied 6-byte `node` identifier.
+///
+/// Throws `length` when `node` is not exactly 6 bytes.
++ fn v1_with_node(node: local &[u8]) Uuid !Error {
+    if node.length != UUID_NODE_LENGTH {
+        throw .length("a UUID node is 6 bytes, not " + node.length)
+    }
+    let ticks, seq = next_gregorian_state()
+    return build_v1(ticks, seq, node)
+}
+
+/// Returns a version 1 UUID built from an explicit Unix nanosecond timestamp, 14-bit `clock_seq`,
+/// and 6-byte `node`.
+///
+/// Throws `length` if `clock_seq > 0x3fff` or `node.length != 6`.
++ fn v1_at(unix_ns: uint, clock_seq: u16, node: local &[u8]) Uuid !Error {
+    let ticks = unix_ns / 100 + GREGORIAN_EPOCH_OFFSET
+    return v1_from_ticks(ticks, clock_seq, node) !>
+}
+
+/// Returns a version 1 UUID built from raw 60-bit Gregorian 100-nanosecond `ticks` (since
+/// 1582-10-15T00:00:00Z), 14-bit `clock_seq`, and 6-byte `node`.
+///
+/// Throws `length` if `ticks > MAX_GREGORIAN_TICKS`, `clock_seq > 0x3fff`, or `node.length != 6`.
++ fn v1_from_ticks(ticks: uint, clock_seq: u16, node: local &[u8]) Uuid !Error {
+    validate_gregorian_parts(ticks, clock_seq, node) !>
+    return build_v1(ticks, clock_seq, node)
+}
+
+/// Returns a reordered Gregorian time-ordered UUID: version 6 (RFC 9562 section 5.6).
+///
+/// Like version 1, but stores the 60-bit timestamp in big-endian chronological order so IDs sort
+/// by creation time. Uses a per-thread random multicast node identifier.
++ fn v6() Uuid {
+    let ticks, seq = next_gregorian_state()
+    return build_v6(ticks, seq, &greg_node)
+}
+
+/// Returns a new version 6 UUID as its canonical 36-character string.
++ fn v6_string() String {
+    return v6().to_string()
+}
+
+/// Returns a version 6 UUID using the caller-supplied 6-byte `node` identifier.
+///
+/// Throws `length` when `node` is not exactly 6 bytes.
++ fn v6_with_node(node: local &[u8]) Uuid !Error {
+    if node.length != UUID_NODE_LENGTH {
+        throw .length("a UUID node is 6 bytes, not " + node.length)
+    }
+    let ticks, seq = next_gregorian_state()
+    return build_v6(ticks, seq, node)
+}
+
+/// Returns a version 6 UUID built from an explicit Unix nanosecond timestamp, 14-bit `clock_seq`,
+/// and 6-byte `node`.
+///
+/// Throws `length` if `clock_seq > 0x3fff` or `node.length != 6`.
++ fn v6_at(unix_ns: uint, clock_seq: u16, node: local &[u8]) Uuid !Error {
+    let ticks = unix_ns / 100 + GREGORIAN_EPOCH_OFFSET
+    return v6_from_ticks(ticks, clock_seq, node) !>
+}
+
+/// Returns a version 6 UUID built from raw 60-bit Gregorian 100-nanosecond `ticks`, 14-bit
+/// `clock_seq`, and 6-byte `node`.
+///
+/// Throws `length` if `ticks > MAX_GREGORIAN_TICKS`, `clock_seq > 0x3fff`, or `node.length != 6`.
++ fn v6_from_ticks(ticks: uint, clock_seq: u16, node: local &[u8]) Uuid !Error {
+    validate_gregorian_parts(ticks, clock_seq, node) !>
+    return build_v6(ticks, clock_seq, node)
+}
+
+/// Returns the smallest valid RFC 9562 version 6 UUID for `unix_ns` (clock_seq and node zero).
++ fn v6_min(unix_ns: uint) Uuid {
+    let ticks = unix_ns / 100 + GREGORIAN_EPOCH_OFFSET
+    let zero_node: [u8 x 6] = { 0... }
+    return build_v6(ticks, 0, &zero_node)
+}
+
+/// Returns the largest valid RFC 9562 version 6 UUID for `unix_ns` (clock_seq and node all ones).
++ fn v6_max(unix_ns: uint) Uuid {
+    let ticks = unix_ns / 100 + GREGORIAN_EPOCH_OFFSET
+    let max_node: [u8 x 6] = { 0xff... }
+    return build_v6(ticks, 0x3fff, &max_node)
+}
+
+fn validate_gregorian_parts(ticks: uint, clock_seq: u16, node: local &[u8]) !Error {
+    if ticks > MAX_GREGORIAN_TICKS {
+        throw .length("Gregorian timestamp " + ticks + " exceeds 60-bit maximum")
+    }
+    if clock_seq > 0x3fff {
+        throw .length("clock_seq " + clock_seq + " exceeds 14-bit maximum")
+    }
+    if node.length != UUID_NODE_LENGTH {
+        throw .length("a UUID node is 6 bytes, not " + node.length)
+    }
+}
+
+fn next_gregorian_state() (uint, u16) {
+    if !greg_initialized {
+        let seed: [u8 x 8] = @undefined
+        crypto.random_bytes_in(&seed)
+        greg_clock_seq = (((seed[0].to(uint) << 8) | seed[1].to(uint)) & 0x3fff).to(u16)
+        let i: uint = 0
+        while i < 6 {
+            greg_node[i] = seed[2 + i]
+            i++
+        }
+        // RFC 9562 section 6.10: set multicast bit on random 48-bit node IDs
+        greg_node[0] |= 0x01
+        greg_initialized = true
+    }
+
+    let now = time.unix_ns() / 100 + GREGORIAN_EPOCH_OFFSET
+    if now > greg_last_ticks {
+        greg_last_ticks = now
+    } else {
+        if greg_last_ticks < MAX_GREGORIAN_TICKS {
+            greg_last_ticks++
+        } else {
+            greg_clock_seq = (greg_clock_seq + 1) & 0x3fff
+        }
+    }
+    return (greg_last_ticks, greg_clock_seq)
+}
+
+fn build_v1(ticks: uint, clock_seq: u16, node: local &[u8]) Uuid {
+    let id = Uuid.nil()
+    let time_low = ticks & 0xffffffff
+    let time_mid = (ticks >> 32) & 0xffff
+    let time_hi = (ticks >> 48) & 0x0fff
+
+    id.bytes[0] = ((time_low >> 24) & 0xff).to(u8)
+    id.bytes[1] = ((time_low >> 16) & 0xff).to(u8)
+    id.bytes[2] = ((time_low >> 8) & 0xff).to(u8)
+    id.bytes[3] = (time_low & 0xff).to(u8)
+
+    id.bytes[4] = ((time_mid >> 8) & 0xff).to(u8)
+    id.bytes[5] = (time_mid & 0xff).to(u8)
+
+    id.bytes[6] = (0x10 | ((time_hi >> 8) & 0x0f)).to(u8)
+    id.bytes[7] = (time_hi & 0xff).to(u8)
+
+    id.bytes[8] = (0x80 | ((clock_seq.to(uint) >> 8) & 0x3f)).to(u8)
+    id.bytes[9] = (clock_seq & 0xff).to(u8)
+
+    let i: uint = 0
+    while i < 6 {
+        id.bytes[10 + i] = node[i]
+        i++
+    }
+    return id
+}
+
+fn build_v6(ticks: uint, clock_seq: u16, node: local &[u8]) Uuid {
+    let id = Uuid.nil()
+    let time_hi = (ticks >> 28) & 0xffffffff
+    let time_mid = (ticks >> 12) & 0xffff
+    let time_lo = ticks & 0x0fff
+
+    id.bytes[0] = ((time_hi >> 24) & 0xff).to(u8)
+    id.bytes[1] = ((time_hi >> 16) & 0xff).to(u8)
+    id.bytes[2] = ((time_hi >> 8) & 0xff).to(u8)
+    id.bytes[3] = (time_hi & 0xff).to(u8)
+
+    id.bytes[4] = ((time_mid >> 8) & 0xff).to(u8)
+    id.bytes[5] = (time_mid & 0xff).to(u8)
+
+    id.bytes[6] = (0x60 | ((time_lo >> 8) & 0x0f)).to(u8)
+    id.bytes[7] = (time_lo & 0xff).to(u8)
+
+    id.bytes[8] = (0x80 | ((clock_seq.to(uint) >> 8) & 0x3f)).to(u8)
+    id.bytes[9] = (clock_seq & 0xff).to(u8)
+
+    let i: uint = 0
+    while i < 6 {
+        id.bytes[10 + i] = node[i]
+        i++
+    }
+    return id
+}
+
+fn extract_v1_ticks(b: local &[u8]) uint {
+    let time_low = (b[0].to(uint) << 24) | (b[1].to(uint) << 16) | (b[2].to(uint) << 8) | b[3].to(uint)
+    let time_mid = (b[4].to(uint) << 8) | b[5].to(uint)
+    let time_hi = ((b[6].to(uint) & 0x0f) << 8) | b[7].to(uint)
+    return (time_hi << 48) | (time_mid << 32) | time_low
+}
+
+fn extract_v6_ticks(b: local &[u8]) uint {
+    let time_hi = (b[0].to(uint) << 24) | (b[1].to(uint) << 16) | (b[2].to(uint) << 8) | b[3].to(uint)
+    let time_mid = (b[4].to(uint) << 8) | b[5].to(uint)
+    let time_lo = ((b[6].to(uint) & 0x0f) << 8) | b[7].to(uint)
+    return (time_hi << 28) | (time_mid << 12) | time_lo
+}

@@ -1,0 +1,190 @@
+use uuid
+use valk.time
+
+test "UUIDv1 and UUIDv6 RFC 9562 Appendix A test vectors" {
+    // RFC 9562 A.1 & A.5: 2022-02-22 19:22:22.00 UTC
+    let unix_ns: uint = 1645557742000000000
+    let ticks: uint = 0x01ec9414c232ab00
+    let clock_seq: u16 = 0x33c8
+    let node: [u8 x 6] = { 0x9e, 0x6b, 0xde, 0xce, 0xd8, 0x46 }
+
+    let id1 = uuid.v1_at(unix_ns, clock_seq, &node) ! { assert(false) return }
+    assert(id1.to_string() == "c232ab00-9414-11ec-b3c8-9e6bdeced846")
+    assert(id1.version() == 1)
+    assert(id1.variant() == uuid.Variant.rfc)
+    assert(id1.timestamp_ticks() == ticks)
+    assert(id1.unix_ns() == unix_ns)
+    assert(id1.unix_ms() == 1645557742000)
+    assert(id1.clock_seq() == clock_seq)
+    let n1 = id1.node()
+    let i: uint = 0
+    while i < 6 {
+        assert(n1[i] == node[i])
+        i++
+    }
+
+    let id1_ticks = uuid.v1_from_ticks(ticks, clock_seq, &node) ! { assert(false) return }
+    assert(id1_ticks == id1)
+
+    let id6 = uuid.v6_at(unix_ns, clock_seq, &node) ! { assert(false) return }
+    assert(id6.to_string() == "1ec9414c-232a-6b00-b3c8-9e6bdeced846")
+    assert(id6.version() == 6)
+    assert(id6.variant() == uuid.Variant.rfc)
+    assert(id6.timestamp_ticks() == ticks)
+    assert(id6.unix_ns() == unix_ns)
+    assert(id6.unix_ms() == 1645557742000)
+    assert(id6.clock_seq() == clock_seq)
+    let n6 = id6.node()
+    i = 0
+    while i < 6 {
+        assert(n6[i] == node[i])
+        i++
+    }
+
+    let id6_ticks = uuid.v6_from_ticks(ticks, clock_seq, &node) ! { assert(false) return }
+    assert(id6_ticks == id6)
+
+    // Lossless v1 <-> v6 conversion
+    assert((id1.to_v6() ! { assert(false) return }) == id6)
+    assert((id6.to_v1() ! { assert(false) return }) == id1)
+}
+
+test "UUIDv1 and UUIDv6 live generation, ordering, and node handling" {
+    let a1 = uuid.v1()
+    assert(a1.version() == 1)
+    assert(a1.variant() == uuid.Variant.rfc)
+    // Multicast bit must be set on randomly generated node IDs (RFC 9562 section 6.10)
+    assert((a1.node()[0] & 0x01) == 1)
+    let now = time.unix_ms()
+    assert(a1.unix_ms() <= now + 1000)
+    assert(a1.unix_ms() > now - 10000)
+    assert(a1.unix_ns() >= a1.unix_ms() * 1_000_000)
+
+    let s1 = uuid.v1_string()
+    assert(s1.length == uuid.UUID_STRING_LENGTH)
+    assert((uuid.parse(s1) ! { assert(false) return }).version() == 1)
+
+    let custom_node: [u8 x 6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 }
+    let w1 = uuid.v1_with_node(&custom_node) ! { assert(false) return }
+    assert(w1.version() == 1)
+    assert(w1.node()[0] == 0x00 && w1.node()[5] == 0x55)
+
+    let s6 = uuid.v6_string()
+    assert(s6.length == uuid.UUID_STRING_LENGTH)
+    assert((uuid.parse(s6) ! { assert(false) return }).version() == 6)
+
+    let w6 = uuid.v6_with_node(&custom_node) ! { assert(false) return }
+    assert(w6.version() == 6)
+    assert(w6.node()[0] == 0x00 && w6.node()[5] == 0x55)
+
+    // v6 IDs are strictly monotonic in byte order
+    let prev = uuid.v6()
+    let ordered = true
+    let count: uint = 0
+    while count++ < 1000 {
+        let cur = uuid.v6()
+        if !(cur > prev) || cur.version() != 6 || cur.variant() != uuid.Variant.rfc : ordered = false
+        prev = cur
+    }
+    assert(ordered)
+
+    // v6 range bounds
+    let ns: uint = 1700000000123456700
+    let lo = uuid.v6_min(ns)
+    let mid = uuid.v6_at(ns, 0x1234, &custom_node) ! { assert(false) return }
+    let hi = uuid.v6_max(ns)
+    let next_lo = uuid.v6_min(ns + 100)
+    assert(lo.version() == 6 && lo.variant() == uuid.Variant.rfc)
+    assert(hi.version() == 6 && hi.variant() == uuid.Variant.rfc)
+    assert(lo <= mid && mid <= hi && hi < next_lo)
+    assert(lo.unix_ns() == ns && hi.unix_ns() == ns)
+}
+
+test "Timestamp, clock_seq, node extraction edge cases and errors" {
+    // Non-Gregorian versions return 0 / zeroed node for Gregorian fields
+    let v4 = uuid.v4()
+    assert(v4.unix_ms() == 0)
+    assert(v4.unix_ns() == 0)
+    assert(v4.timestamp_ticks() == 0)
+    assert(v4.clock_seq() == 0)
+    let znode = v4.node()
+    assert(znode[0] == 0 && znode[5] == 0)
+
+    let v7 = uuid.v7_at(1700000000123) ! { assert(false) return }
+    assert(v7.unix_ms() == 1700000000123)
+    assert(v7.unix_ns() == 1700000000123000000)
+    assert(v7.timestamp_ticks() == 0)
+    assert(v7.clock_seq() == 0)
+
+    // Pre-1970 Gregorian ticks report ticks accurately and 0 for unix_ms / unix_ns
+    let node: [u8 x 6] = { 1, 2, 3, 4, 5, 6 }
+    let early = uuid.v1_from_ticks(12345, 7, &node) ! { assert(false) return }
+    assert(early.timestamp_ticks() == 12345)
+    assert(early.unix_ms() == 0)
+    assert(early.unix_ns() == 0)
+    assert(early.clock_seq() == 7)
+
+    // RFC namespace constants are v1 UUIDs from 1998
+    assert(uuid.NAMESPACE_DNS.version() == 1)
+    assert(uuid.NAMESPACE_DNS.unix_ms() > 0)
+    assert(uuid.NAMESPACE_DNS.clock_seq() == 0x00b4)
+
+    // Invalid conversions throw .syntax
+    let threw = false
+    v4.to_v6() ! {
+        assert(E is .syntax)
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    v4.to_v1() ! {
+        assert(E is .syntax)
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    uuid.v6().to_v6() ! {
+        assert(E is .syntax)
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    uuid.v1().to_v1() ! {
+        assert(E is .syntax)
+        threw = true
+    }
+    assert(threw)
+
+    // Invalid lengths and out-of-range fields throw .length
+    let bad_node: [u8 x 5] = { 0... }
+    threw = false
+    uuid.v1_with_node(&bad_node) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    uuid.v6_with_node(&bad_node) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    uuid.v1_from_ticks(uuid.MAX_GREGORIAN_TICKS + 1, 0, &node) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+
+    threw = false
+    uuid.v6_from_ticks(100, 0x4000, &node) ! {
+        assert(E is .length)
+        threw = true
+    }
+    assert(threw)
+}

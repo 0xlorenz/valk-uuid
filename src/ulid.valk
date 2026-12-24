@@ -7,11 +7,10 @@ use valk.time
 /// Character length of a Crockford Base32 ULID string (26).
 + value ULID_STRING_LENGTH (26)
 
-value CROCKFORD ("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
-
 // Per-thread monotonicity state for ULID generation within the same millisecond.
 global ulid_last_ms: uint (0)
 global ulid_last_rand: [u8 x 10] ({ 0... })
+global ulid_has_state: bool (false)
 
 /// The 16 bytes of a ULID (Universally Unique Lexicographically Sortable Identifier).
 ///
@@ -31,6 +30,13 @@ global ulid_last_rand: [u8 x 10] ({ 0... })
         return SELF { bytes: { 0xff... } }
     }
 
+    /// Parses a 26-character Crockford Base32 string or byte slice as a ULID.
+    ///
+    /// With `tolerant: true`, Crockford aliases `I`/`i`/`L`/`l` map to `1` and `O`/`o` map to `0`.
+    + static fn parse(text: local &[u8], tolerant: bool (false)) SELF !Error {
+        return parse_ulid_bytes(text, tolerant) !>
+    }
+
     /// Reads 16 bytes as a ULID, such as a binary column from a database.
     ///
     /// Throws `length` when `bytes` is not exactly 16 bytes.
@@ -38,24 +44,27 @@ global ulid_last_rand: [u8 x 10] ({ 0... })
         return ulid_from_bytes(bytes) !>
     }
 
+    /// Builds a ULID from a big-endian `(high, low)` pair of 64-bit unsigned integers.
+    + static fn from_u64_pair(high: u64, low: u64) SELF {
+        let id = SELF.nil()
+        write_u64_be_into(&id.bytes, 0, high)
+        write_u64_be_into(&id.bytes, 8, low)
+        return id
+    }
+
+    /// Returns the 128-bit value as a big-endian `(high, low)` pair of 64-bit unsigned integers.
+    + fn to_u64_pair() (u64, u64) {
+        return bytes16_u64_pair(&this.bytes)
+    }
+
     /// Returns whether every byte is zero.
     + fn is_nil() bool {
-        let i: uint = 0
-        while i < 16 {
-            if this.bytes[i] != 0 : return false
-            i++
-        }
-        return true
+        return bytes16_is_nil(&this.bytes)
     }
 
     /// Returns whether every byte is 0xff.
     + fn is_max() bool {
-        let i: uint = 0
-        while i < 16 {
-            if this.bytes[i] != 0xff : return false
-            i++
-        }
-        return true
+        return bytes16_is_max(&this.bytes)
     }
 
     /// Returns the timestamp embedded in the ULID, in milliseconds since the Unix epoch.
@@ -124,12 +133,7 @@ global ulid_last_rand: [u8 x 10] ({ 0... })
 
     /// Returns whether two ULIDs are equal. Backs `==`.
     + fn equals(other: SELF) bool $eq {
-        let i: uint = 0
-        while i < 16 {
-            if this.bytes[i] != other.bytes[i] : return false
-            i++
-        }
-        return true
+        return bytes16_eq(&this.bytes, &other.bytes)
     }
 
     /// Orders ULIDs by their bytes (matching chronological and string order).
@@ -144,27 +148,12 @@ global ulid_last_rand: [u8 x 10] ({ 0... })
 
     /// Returns -1, 0 or 1, comparing the bytes in order.
     + fn compare(other: SELF) int {
-        let i: uint = 0
-        while i < 16 {
-            let mine = this.bytes[i]
-            let theirs = other.bytes[i]
-            if mine < theirs : return -1
-            if mine > theirs : return 1
-            i++
-        }
-        return 0
+        return bytes16_cmp(&this.bytes, &other.bytes)
     }
 
     /// Hashes the bytes, so a ULID can be a `HashMap` key.
     + fn hash() uint {
-        let hash: uint = 0xcbf29ce484222325
-        let i: uint = 0
-        while i < 16 {
-            hash ^= this.bytes[i]
-            hash *= 0x100000001b3
-            i++
-        }
-        return hash
+        return hash_bytes_16(&this.bytes)
     }
 
     /// Returns `to_string()`: `valk.json` writes a `Ulid` as a 26-character JSON string.
@@ -176,6 +165,145 @@ global ulid_last_rand: [u8 x 10] ({ 0... })
     + static fn from_json_value_auto[X](value: X) Ulid !LookupError {
         if !value.is_string : throw .missing
         return parse_ulid_bytes(value.string) ! throw .missing
+    }
+
+    /// Reads a `Ulid` from a SQL text or 16-byte binary blob cell, for `valk-sql` row scanning.
+    + static fn from_sql_value(cell: $X) Ulid !Error {
+        if cell.is_blob() {
+            if cell.text.bytes == ULID_BYTES_LENGTH : return ulid_from_bytes(cell.text) !>
+            return parse_ulid_bytes(cell.text) !>
+        }
+        if cell.is_text() : return parse_ulid_bytes(cell.text) !>
+        throw .syntax("expected SQL text or 16-byte blob for ULID")
+    }
+}
+
+/// Reusable monotonic ULID generator with configurable overflow handling and custom clock support.
+///
+/// Keeps its own 48-bit timestamp and 80-bit random state, isolated from the per-thread state
+/// used by `ulid()`. Allocate once and reuse across calls with zero per-ID heap allocations.
++ class UlidGenerator {
+    last_ms: uint (0)
+    last_rand: [u8 x 10] ({ 0... })
+    has_state: bool (false)
+    overflow: OverflowMode (OverflowMode.borrow)
+
+    /// Creates a new monotonic ULID generator with the given `overflow` policy.
+    + static fn new(overflow: OverflowMode (OverflowMode.borrow)) SELF {
+        return SELF { overflow: overflow }
+    }
+
+    /// Resets the generator's monotonic state so the next call seeds fresh from its timestamp.
+    + fn reset() {
+        this.last_ms = 0
+        let i: uint = 0
+        while i < 10 {
+            this.last_rand[i] = 0
+            i++
+        }
+        this.has_state = false
+    }
+
+    /// Seeds the generator's last timestamp and 10-byte random state directly (useful for testing
+    /// overflow behavior or resuming persisted monotonic state).
+    ///
+    /// Throws `length` if `unix_ms > MAX_UNIX_MS` or `rand10.length != 10`.
+    + fn seed(unix_ms: uint, rand10: local &[u8]) !Error {
+        if unix_ms > MAX_UNIX_MS {
+            throw .length("timestamp " + unix_ms + " exceeds 48-bit maximum")
+        }
+        if rand10.length != 10 {
+            throw .length("ULID random seed must be 10 bytes, not " + rand10.length)
+        }
+        this.last_ms = unix_ms
+        let i: uint = 0
+        while i < 10 {
+            this.last_rand[i] = rand10[i]
+            i++
+        }
+        this.has_state = true
+    }
+
+    /// Returns the next monotonic ULID using the system wall clock.
+    + fn next() Ulid !Error {
+        return this.next_at(time.unix_ms()) !>
+    }
+
+    /// Returns the next monotonic ULID for the caller-supplied `unix_ms` timestamp.
+    ///
+    /// Throws `length` if `unix_ms > MAX_UNIX_MS`, or `overflow` if the 80-bit random component
+    /// overflows in `OverflowMode.error` or borrowing would exceed `MAX_UNIX_MS`.
+    + fn next_at(unix_ms: uint) Ulid !Error {
+        if unix_ms > MAX_UNIX_MS {
+            throw .length("timestamp " + unix_ms + " exceeds 48-bit maximum")
+        }
+        let now = unix_ms
+        if this.has_state && now <= this.last_ms {
+            now = this.last_ms
+            if increment_80(&this.last_rand) {
+                if this.overflow == OverflowMode.error {
+                    // Restore all-0xff so repeated calls also fail rather than wrapping to 0
+                    let k: uint = 0
+                    while k < 10 {
+                        this.last_rand[k] = 0xff
+                        k++
+                    }
+                    throw .overflow("ULID 80-bit monotonic entropy overflow at ms " + now)
+                }
+                if now >= MAX_UNIX_MS {
+                    let k: uint = 0
+                    while k < 10 {
+                        this.last_rand[k] = 0xff
+                        k++
+                    }
+                    throw .overflow("ULID timestamp overflow past MAX_UNIX_MS")
+                }
+                now++
+            }
+        } else {
+            crypto.random_bytes_in(&this.last_rand)
+        }
+        this.last_ms = now
+        this.has_state = true
+
+        let id = Ulid.nil()
+        write_timestamp_48(&id.bytes, now)
+        let i: uint = 0
+        while i < 10 {
+            id.bytes[6 + i] = this.last_rand[i]
+            i++
+        }
+        return id
+    }
+
+    /// Fills `out` with strictly monotonic ULIDs using the system wall clock.
+    + fn fill(out: local mut &[Ulid]) uint !Error {
+        if out.length == 0 : return 0
+        let written: uint = 0
+        while written < out.length {
+            let take = out.length - written
+            if take > 64 : take = 64
+            let chunk_ms = time.unix_ms()
+            let j: uint = 0
+            while j < take {
+                out[written++] = this.next_at(chunk_ms) !>
+                j++
+            }
+        }
+        return written
+    }
+
+    /// Fills `out` with strictly monotonic ULIDs at an explicit `unix_ms` timestamp.
+    + fn fill_at(out: local mut &[Ulid], unix_ms: uint) uint !Error {
+        if unix_ms > MAX_UNIX_MS {
+            throw .length("timestamp " + unix_ms + " exceeds 48-bit maximum")
+        }
+        let i: uint = 0
+        while i < out.length {
+            out[i] = this.next_at(unix_ms) !>
+            i++
+        }
+        return out.length
     }
 }
 
@@ -273,29 +401,33 @@ global ulid_last_rand: [u8 x 10] ({ 0... })
     return ulid().to_string()
 }
 
-/// Parses a 26-character Crockford Base32 string as a ULID (case-insensitive).
+/// Parses a 26-character Crockford Base32 string or byte slice as a ULID (case-insensitive).
 ///
-/// Throws `syntax` if the string is not 26 valid Crockford Base32 characters or overflows 128 bits.
-+ fn parse_ulid(text: String) Ulid !Error {
-    return parse_ulid_bytes(text) !>
+/// With `tolerant: true`, accepts Crockford Base32 aliases `I`/`i`/`L`/`l` as `1` and `O`/`o` as `0`.
+/// Throws `syntax` if the input is not 26 valid Crockford Base32 characters or overflows 128 bits.
++ fn parse_ulid(text: local &[u8], tolerant: bool (false)) Ulid !Error {
+    return parse_ulid_bytes(text, tolerant) !>
 }
 
 /// Parses 26 raw ASCII Crockford Base32 bytes as a ULID (case-insensitive) without allocating
 /// a `String`.
 ///
+/// With `tolerant: true`, accepts Crockford Base32 aliases `I`/`i`/`L`/`l` as `1` and `O`/`o` as `0`.
 /// Throws `syntax` if the bytes are not 26 valid Crockford Base32 characters or overflow 128 bits.
-+ fn parse_ulid_bytes(bytes: local &[u8]) Ulid !Error {
++ fn parse_ulid_bytes(bytes: local &[u8], tolerant: bool (false)) Ulid !Error {
     if bytes.length != ULID_STRING_LENGTH {
         throw .syntax("'" + preview_input(bytes) + "' is not a 26-character ULID")
     }
-    let v: [u8 x 26] = { 0... }
+    ensure_decode_tables()
+    let table: local &[u8] = tolerant ? &CROCKFORD_DECODE_TOLERANT : &CROCKFORD_DECODE
+    let v: [u8 x 26] = @undefined
     let i: uint = 0
     while i < 26 {
-        let d = crockford_digit(bytes[i])
-        if d < 0 {
+        let d = table[bytes[i].to(uint)]
+        if (d & 0x80) != 0 {
             throw .syntax("'" + preview_input(bytes) + "' has a character that is not valid Crockford Base32")
         }
-        v[i] = d.to(u8)
+        v[i] = d
         i++
     }
     if v[0] > 7 {
@@ -322,45 +454,57 @@ global ulid_last_rand: [u8 x 10] ({ 0... })
     return id
 }
 
-/// Returns whether text parses as a valid ULID, without allocating.
-+ fn is_valid_ulid(text: String) bool {
-    return is_valid_ulid_bytes(text)
+/// Returns whether text or raw ASCII bytes parse as a valid ULID, without allocating.
+///
+/// With `tolerant: true`, accepts Crockford Base32 aliases `I`/`i`/`L`/`l` as `1` and `O`/`o` as `0`.
++ fn is_valid_ulid(text: local &[u8], tolerant: bool (false)) bool {
+    return is_valid_ulid_bytes(text, tolerant)
 }
 
 /// Returns whether `bytes` parse as a valid ULID, without allocating.
-+ fn is_valid_ulid_bytes(bytes: local &[u8]) bool {
+///
+/// With `tolerant: true`, accepts Crockford Base32 aliases `I`/`i`/`L`/`l` as `1` and `O`/`o` as `0`.
++ fn is_valid_ulid_bytes(bytes: local &[u8], tolerant: bool (false)) bool {
     if bytes.length != ULID_STRING_LENGTH : return false
-    let first = crockford_digit(bytes[0])
-    if first < 0 || first > 7 : return false
+    ensure_decode_tables()
+    let table: local &[u8] = tolerant ? &CROCKFORD_DECODE_TOLERANT : &CROCKFORD_DECODE
+    let first = table[bytes[0].to(uint)]
+    if first > 7 : return false
     let i: uint = 1
     while i < 26 {
-        if crockford_digit(bytes[i]) < 0 : return false
+        if (table[bytes[i].to(uint)] & 0x80) != 0 : return false
         i++
     }
     return true
 }
 
-fn next_monotonic_ulid(now: uint) Ulid {
-    if now <= ulid_last_ms {
-        now = ulid_last_ms
-        // Increment 80-bit big-endian random component by 1
-        let carry = true
-        let idx: int = 9
-        while idx >= 0 && carry {
-            let v = ulid_last_rand[idx.to(uint)]
-            if v == 0xff {
-                ulid_last_rand[idx.to(uint)] = 0
-            } else {
-                ulid_last_rand[idx.to(uint)] = v + 1
-                carry = false
-            }
-            idx--
+// Increments an 80-bit big-endian buffer in place; returns true on carry-out (overflow).
+fn increment_80(buf: local mut &[u8]) bool {
+    let idx: int = 9
+    while idx >= 0 {
+        let v = buf[idx.to(uint)]
+        if v == 0xff {
+            buf[idx.to(uint)] = 0
+        } else {
+            buf[idx.to(uint)] = v + 1
+            return false
         }
-        if carry : now++
+        idx--
+    }
+    return true
+}
+
+fn next_monotonic_ulid(now: uint) Ulid {
+    if ulid_has_state && now <= ulid_last_ms {
+        now = ulid_last_ms
+        if increment_80(&ulid_last_rand) {
+            if now < MAX_UNIX_MS : now++
+        }
     } else {
         crypto.random_bytes_in(&ulid_last_rand)
     }
     ulid_last_ms = now
+    ulid_has_state = true
 
     let id = Ulid.nil()
     write_timestamp_48(&id.bytes, now)
@@ -398,17 +542,4 @@ fn write_base32_block(out: local mut &[u8], offset: uint, b0: u8, b1: u8, b2: u8
     out[offset + 5] = CROCKFORD[((b3 & 0x7c) >> 2).to(uint)]
     out[offset + 6] = CROCKFORD[(((b3 & 0x03) << 3) | ((b4 & 0xe0) >> 5)).to(uint)]
     out[offset + 7] = CROCKFORD[(b4 & 0x1f).to(uint)]
-}
-
-fn crockford_digit(ch: u8) int {
-    if ch >= '0' && ch <= '9' : return (ch - '0').to(int)
-    let upper = (ch >= 'a' && ch <= 'z') ? (ch - 'a' + 'A') : ch
-    if upper >= 'A' && upper <= 'H' : return (upper - 'A' + 10).to(int)
-    if upper == 'J' : return 18
-    if upper == 'K' : return 19
-    if upper == 'M' : return 20
-    if upper == 'N' : return 21
-    if upper >= 'P' && upper <= 'T' : return (upper - 'P' + 22).to(int)
-    if upper >= 'V' && upper <= 'Z' : return (upper - 'V' + 27).to(int)
-    return -1
 }

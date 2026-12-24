@@ -1,0 +1,247 @@
+use uuid
+use valk.io
+
+class ChunkedWriter is io.Writer {
+    + buf: ByteBuffer
+    + max_chunk: uint
+    + calls: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.calls++
+        let take = data.length
+        if take > this.max_chunk : take = this.max_chunk
+        this.buf.write(data.view(0, take))
+        return take
+    }
+}
+
+struct MockSqlCell {
+    kind: uint // 0 = null/int, 1 = text, 2 = blob
+    + text: String
+
+    + fn is_text() bool {
+        return this.kind == 1
+    }
+
+    + fn is_blob() bool {
+        return this.kind == 2
+    }
+}
+
+test "Uppercase, braced, and Base64URL formatting and parsing" {
+    assert(uuid.UUID_BRACED_LENGTH == 38)
+    assert(uuid.UUID_BASE64_LENGTH == 22)
+
+    let id = uuid.Uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8") ! { assert(false) return }
+    assert(id == uuid.NAMESPACE_DNS)
+
+    // Uppercase hyphenated & uppercase hex
+    assert(id.to_upper() == "6BA7B810-9DAD-11D1-80B4-00C04FD430C8")
+    assert(id.to_hex_upper() == "6BA7B8109DAD11D180B400C04FD430C8")
+    assert(id.to_braced() == "{6ba7b810-9dad-11d1-80b4-00c04fd430c8}")
+    assert((uuid.parse(id.to_upper()) ! { assert(false) return }) == id)
+    assert((uuid.parse(id.to_hex_upper()) ! { assert(false) return }) == id)
+    assert((uuid.parse(id.to_braced()) ! { assert(false) return }) == id)
+
+    // Zero-copy *_in variants
+    let ubuf: [u8 x uuid.UUID_STRING_LENGTH] = @undefined
+    assert((id.to_upper_in(&ubuf) ! { assert(false) return }) == 36)
+    let uview: local &[u8] = &ubuf
+    assert(uview.to_string() == id.to_upper())
+
+    let hbuf: [u8 x uuid.UUID_HEX_LENGTH] = @undefined
+    assert((id.to_hex_upper_in(&hbuf) ! { assert(false) return }) == 32)
+    let hview: local &[u8] = &hbuf
+    assert(hview.to_string() == id.to_hex_upper())
+
+    let bbuf: [u8 x uuid.UUID_BRACED_LENGTH] = @undefined
+    assert((id.to_braced_in(&bbuf) ! { assert(false) return }) == 38)
+    let bview: local &[u8] = &bbuf
+    assert(bview.to_string() == id.to_braced())
+
+    let b64buf: [u8 x uuid.UUID_BASE64_LENGTH] = @undefined
+    assert((id.to_base64_in(&b64buf) ! { assert(false) return }) == 22)
+    let b64view: local &[u8] = &b64buf
+    assert(b64view.to_string() == id.to_base64())
+
+    // Streaming *_into variants
+    let cw = ChunkedWriter { buf: ByteBuffer.new(64), max_chunk: 5 }
+    assert((id.to_upper_into(cw) ! { assert(false) return }) == 36)
+    assert(cw.buf.to_string() == id.to_upper())
+
+    cw.buf.clear()
+    assert((id.to_hex_upper_into(cw) ! { assert(false) return }) == 32)
+    assert(cw.buf.to_string() == id.to_hex_upper())
+
+    cw.buf.clear()
+    assert((id.to_braced_into(cw) ! { assert(false) return }) == 38)
+    assert(cw.buf.to_string() == id.to_braced())
+
+    cw.buf.clear()
+    assert((id.to_base64_into(cw) ! { assert(false) return }) == 22)
+    assert(cw.buf.to_string() == id.to_base64())
+
+    // Base64URL boundary vectors and round-trips
+    assert(uuid.nil().to_base64() == "AAAAAAAAAAAAAAAAAAAAAA")
+    assert((uuid.parse_base64("AAAAAAAAAAAAAAAAAAAAAA") ! { assert(false) return }).is_nil())
+    assert(uuid.max().to_base64() == "_____________________w")
+    assert((uuid.Uuid.from_base64("_____________________w") ! { assert(false) return }).is_max())
+    assert((uuid.parse_base64(id.to_base64()) ! { assert(false) return }) == id)
+
+    let i: uint = 0
+    while i++ < 64 {
+        let r = uuid.v4()
+        let enc = r.to_base64()
+        assert(enc.length == 22)
+        assert((uuid.parse_base64(enc) ! { assert(false) return }) == r)
+    }
+
+    // Invalid Base64URL inputs: wrong length, invalid chars, non-zero trailing bits
+    let bad_b64 = Array[String]{
+        "",
+        "AAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAA==",
+        "AAAAAAAAAAAAAAAAAAAAA+",
+        "AAAAAAAAAAAAAAAAAAAAA/",
+        "AAAAAAAAAAAAAAAAAAAAAB",
+        "_____________________x"
+    }
+    each bad_b64 as bad {
+        let threw = false
+        uuid.parse_base64(bad) ! {
+            assert(E is .syntax)
+            threw = true
+        }
+        assert(threw)
+    }
+
+    // Undersized buffer errors for new *_in methods
+    let small35: [u8 x 35] = { 0... }
+    let small31: [u8 x 31] = { 0... }
+    let small37: [u8 x 37] = { 0... }
+    let small21: [u8 x 21] = { 0... }
+    let threw = false
+    id.to_upper_in(&small35) ! { assert(E is .length) threw = true }
+    assert(threw)
+    threw = false
+    id.to_hex_upper_in(&small31) ! { assert(E is .length) threw = true }
+    assert(threw)
+    threw = false
+    id.to_braced_in(&small37) ! { assert(E is .length) threw = true }
+    assert(threw)
+    threw = false
+    id.to_base64_in(&small21) ! { assert(E is .length) threw = true }
+    assert(threw)
+}
+
+test "Microsoft mixed-endian GUID, u64 pairs, and RFC 9562 fields" {
+    let id = uuid.parse("00112233-4455-6677-8899-aabbccddeeff") ! { assert(false) return }
+    let expected_le: [u8 x 16] = {
+        0x33, 0x22, 0x11, 0x00,
+        0x55, 0x44,
+        0x77, 0x66,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff
+    }
+
+    let got_le = id.to_bytes_le()
+    let i: uint = 0
+    while i < 16 {
+        assert(got_le[i] == expected_le[i])
+        i++
+    }
+    assert((uuid.from_bytes_le(&expected_le) ! { assert(false) return }) == id)
+    assert((uuid.Uuid.from_bytes_le(&expected_le) ! { assert(false) return }) == id)
+
+    let le_buf: [u8 x 16] = { 0... }
+    assert((id.to_bytes_le_in(&le_buf) ! { assert(false) return }) == 16)
+    assert((uuid.from_bytes_le(&le_buf) ! { assert(false) return }) == id)
+
+    let bb = ByteBuffer.new(32)
+    assert((id.to_bytes_le_into(bb) ! { assert(false) return }) == 16)
+    assert((uuid.from_bytes_le(bb) ! { assert(false) return }) == id)
+
+    // Undersized / invalid length
+    let short15: [u8 x 15] = { 0... }
+    let threw = false
+    id.to_bytes_le_in(&short15) ! { assert(E is .length) threw = true }
+    assert(threw)
+    threw = false
+    uuid.from_bytes_le(&short15) ! { assert(E is .length) threw = true }
+    assert(threw)
+
+    // u64 pair conversions on Uuid and Ulid
+    let hi, lo = id.to_u64_pair()
+    assert(hi == 0x0011223344556677)
+    assert(lo == 0x8899aabbccddeeff)
+    assert(uuid.from_u64_pair(hi, lo) == id)
+    assert(uuid.Uuid.from_u64_pair(hi, lo) == id)
+    let nil_hi, nil_lo = uuid.nil().to_u64_pair()
+    assert(nil_hi == 0 && nil_lo == 0)
+    let max_hi, max_lo = uuid.max().to_u64_pair()
+    assert(max_hi == u64.$max && max_lo == u64.$max)
+
+    let u = id.to_ulid()
+    let uhi, ulo = u.to_u64_pair()
+    assert(uhi == hi && ulo == lo)
+    assert(uuid.Ulid.from_u64_pair(uhi, ulo) == u)
+
+    // RFC 9562 fields
+    let f = id.to_fields()
+    assert(f.d1 == 0x00112233)
+    assert(f.d2 == 0x4455)
+    assert(f.d3 == 0x6677)
+    assert(f.d4[0] == 0x88 && f.d4[7] == 0xff)
+    assert((uuid.Uuid.from_fields(f.d1, f.d2, f.d3, &f.d4) ! { assert(false) return }) == id)
+
+    let bad_d4: [u8 x 7] = { 0... }
+    threw = false
+    uuid.Uuid.from_fields(0, 0, 0, &bad_d4) ! { assert(E is .length) threw = true }
+    assert(threw)
+}
+
+test "Direct local &[u8] inputs and SQL cell scanning hooks" {
+    // Byte slices work directly with parse, is_valid, v3, v5, parse_ulid, is_valid_ulid
+    let bb = ByteBuffer.new(64)
+    bb.write("www.example.com")
+    assert(uuid.v5(uuid.NAMESPACE_DNS, bb) == uuid.v5(uuid.NAMESPACE_DNS, "www.example.com"))
+    assert(uuid.v3(uuid.NAMESPACE_DNS, bb) == uuid.v3(uuid.NAMESPACE_DNS, "www.example.com"))
+
+    let u_bb = ByteBuffer.new(64)
+    u_bb.write("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+    assert(uuid.is_valid(u_bb))
+    assert((uuid.parse(u_bb) ! { assert(false) return }) == uuid.NAMESPACE_DNS)
+
+    // SQL text and 16-byte binary blob scanning for Uuid
+    let id = uuid.v7()
+    let text_cell = MockSqlCell { kind: 1, text: id.to_string() }
+    assert((uuid.Uuid.from_sql_value(text_cell) ! { assert(false) return }) == id)
+
+    let raw_view: local &[u8] = &id.bytes
+    let blob_cell = MockSqlCell { kind: 2, text: raw_view.to_string() }
+    assert((uuid.Uuid.from_sql_value(blob_cell) ! { assert(false) return }) == id)
+
+    let text_blob_cell = MockSqlCell { kind: 2, text: id.to_string() }
+    assert((uuid.Uuid.from_sql_value(text_blob_cell) ! { assert(false) return }) == id)
+
+    let bad_cell = MockSqlCell { kind: 0, text: "" }
+    let threw = false
+    uuid.Uuid.from_sql_value(bad_cell) ! { assert(E is .syntax) threw = true }
+    assert(threw)
+
+    // SQL text and 16-byte binary blob scanning for Ulid
+    let u = uuid.ulid()
+    let u_text_cell = MockSqlCell { kind: 1, text: u.to_string() }
+    assert((uuid.Ulid.from_sql_value(u_text_cell) ! { assert(false) return }) == u)
+
+    let u_raw_view: local &[u8] = &u.bytes
+    let u_blob_cell = MockSqlCell { kind: 2, text: u_raw_view.to_string() }
+    assert((uuid.Ulid.from_sql_value(u_blob_cell) ! { assert(false) return }) == u)
+
+    let u_text_blob_cell = MockSqlCell { kind: 2, text: u.to_string() }
+    assert((uuid.Ulid.from_sql_value(u_text_blob_cell) ! { assert(false) return }) == u)
+
+    threw = false
+    uuid.Ulid.from_sql_value(bad_cell) ! { assert(E is .syntax) threw = true }
+    assert(threw)
+}

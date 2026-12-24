@@ -1,15 +1,18 @@
-/// Thrown when text, bytes, buffers, or timestamps are invalid for a UUID or ULID operation.
+/// Thrown when text, bytes, buffers, timestamps, or monotonic counters are invalid.
 ///
-/// - `syntax(message)`: not a valid UUID (32 hex digits, with or without dashes, `urn:uuid:`, or `{...}`) or ULID (26 Crockford Base32 characters).
-/// - `length(message)`: wrong byte count (`from_bytes`, `ulid_from_bytes`, `v8`), destination buffer too small (`*_in`), or timestamp exceeding the 48-bit maximum (`v7_at`, `ulid_at`, and range helpers).
+/// - `syntax(message)`: invalid UUID, ULID, or Base64URL text, or incompatible version conversion.
+/// - `length(message)`: wrong byte count, destination buffer too small, or out-of-range timestamp/field.
+/// - `overflow(message)`: monotonic counter/entropy overflow in `OverflowMode.error` or at `MAX_UNIX_MS`.
 + union Error {
     syntax(String)
     length(String)
+    overflow(String)
 
     + get message: String {
         return match this : String {
             .syntax(msg) => msg
             .length(msg) => msg
+            .overflow(msg) => msg
         }
     }
 
@@ -18,10 +21,17 @@
     }
 }
 
+/// Policy when a monotonic generator exhausts its sub-millisecond counter or entropy space.
++ enum OverflowMode {
+    /// Advance the timestamp by 1 ms and reset the counter/entropy (default).
+    borrow
+    /// Throw `Error.overflow` instead of advancing past the supplied millisecond.
+    error
+}
+
 value ERROR_PREVIEW_LIMIT (64)
 
-// Formats an untrusted byte slice for inclusion in error messages, capping output length
-// so arbitrarily large inputs cannot cause unbounded memory or log amplification.
+// Cap echoed untrusted input in error messages to prevent memory or log amplification.
 fn preview_input(bytes: local &[u8]) String {
     if bytes.length <= ERROR_PREVIEW_LIMIT : return bytes.to_string()
     let buf: [u8 x 67] = @undefined

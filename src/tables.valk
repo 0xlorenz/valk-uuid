@@ -1,0 +1,58 @@
+use valk.sync
+
+value HEX_LOWER ("0123456789abcdef")
+value HEX_UPPER ("0123456789ABCDEF")
+value CROCKFORD ("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+value BASE64URL ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+@shared HEX_DECODE: [u8 x 256] (.{ 0xff... })
+@shared CROCKFORD_DECODE: [u8 x 256] (.{ 0xff... })
+@shared CROCKFORD_DECODE_TOLERANT: [u8 x 256] (.{ 0xff... })
+@shared BASE64URL_DECODE: [u8 x 256] (.{ 0xff... })
+shared decode_tables_once: sync.Once (.new() !!)
+
+fn ensure_decode_tables() $inline {
+    if !decode_tables_once.is_done : decode_tables_once.call(init_decode_tables)
+}
+
+fn init_decode_tables() {
+    let i: uint = 0
+    while i < 10 {
+        HEX_DECODE[('0' + i.to(u8)).to(uint)] = i.to(u8)
+        i++
+    }
+    i = 0
+    while i < 6 {
+        let v = (10 + i).to(u8)
+        HEX_DECODE[('a' + i.to(u8)).to(uint)] = v
+        HEX_DECODE[('A' + i.to(u8)).to(uint)] = v
+        i++
+    }
+
+    i = 0
+    while i < 32 {
+        let ch = CROCKFORD[i]
+        let v = i.to(u8)
+        CROCKFORD_DECODE[ch.to(uint)] = v
+        CROCKFORD_DECODE_TOLERANT[ch.to(uint)] = v
+        if ch >= 'A' && ch <= 'Z' {
+            let lower = (ch - 'A' + 'a').to(uint)
+            CROCKFORD_DECODE[lower] = v
+            CROCKFORD_DECODE_TOLERANT[lower] = v
+        }
+        i++
+    }
+    // Crockford Base32 human-transcription aliases
+    CROCKFORD_DECODE_TOLERANT['I'.to(uint)] = 1
+    CROCKFORD_DECODE_TOLERANT['i'.to(uint)] = 1
+    CROCKFORD_DECODE_TOLERANT['L'.to(uint)] = 1
+    CROCKFORD_DECODE_TOLERANT['l'.to(uint)] = 1
+    CROCKFORD_DECODE_TOLERANT['O'.to(uint)] = 0
+    CROCKFORD_DECODE_TOLERANT['o'.to(uint)] = 0
+
+    i = 0
+    while i < 64 {
+        BASE64URL_DECODE[BASE64URL[i].to(uint)] = i.to(u8)
+        i++
+    }
+}

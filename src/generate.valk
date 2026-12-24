@@ -1,11 +1,169 @@
 use valk.crypto
 use valk.time
 
-// A version 7 id carries the time it was made, and ids made in the same millisecond are kept in
-// order by counting up in the twelve bits that follow it. The counter is a global, and globals
-// are per thread, so two threads never share one.
+// Per-thread monotonicity state for `v7()` and `v7_fill()`.
 global last_ms: uint (0)
 global last_counter: uint (0)
+global v7_has_state: bool (false)
+
+/// Reusable monotonic UUIDv7 generator with configurable overflow handling and custom clock support.
+///
+/// Keeps its own 48-bit timestamp and 12-bit counter state, isolated from the per-thread state
+/// used by `v7()`. Allocate once and reuse across calls with zero per-ID heap allocations.
++ class V7Generator {
+    last_ms: uint (0)
+    last_counter: uint (0)
+    has_state: bool (false)
+    overflow: OverflowMode (OverflowMode.borrow)
+
+    /// Creates a new monotonic UUIDv7 generator with the given `overflow` policy.
+    + static fn new(overflow: OverflowMode (OverflowMode.borrow)) SELF {
+        return SELF { overflow: overflow }
+    }
+
+    /// Resets the generator's monotonic state so the next call seeds fresh from its timestamp.
+    + fn reset() {
+        this.last_ms = 0
+        this.last_counter = 0
+        this.has_state = false
+    }
+
+    /// Seeds the generator's last timestamp and 12-bit counter directly (useful for testing
+    /// overflow behavior or resuming persisted monotonic state).
+    ///
+    /// Throws `length` if `unix_ms > MAX_UNIX_MS` or `counter > 0xfff`.
+    + fn seed(unix_ms: uint, counter: uint) !Error {
+        if unix_ms > MAX_UNIX_MS {
+            throw .length("timestamp " + unix_ms + " exceeds 48-bit maximum")
+        }
+        if counter > 0xfff {
+            throw .length("counter " + counter + " exceeds 12-bit maximum")
+        }
+        this.last_ms = unix_ms
+        this.last_counter = counter
+        this.has_state = true
+    }
+
+    /// Returns the next monotonic version 7 UUID using the system wall clock.
+    ///
+    /// Throws `overflow` if the 12-bit counter overflows in `OverflowMode.error` or exceeds `MAX_UNIX_MS`.
+    + fn next() Uuid !Error {
+        return this.next_at(time.unix_ms()) !>
+    }
+
+    /// Returns the next monotonic version 7 UUID for the caller-supplied `unix_ms` timestamp.
+    ///
+    /// Throws `length` if `unix_ms > MAX_UNIX_MS`, or `overflow` if the 12-bit counter overflows
+    /// in `OverflowMode.error` or borrowing would exceed `MAX_UNIX_MS`.
+    + fn next_at(unix_ms: uint) Uuid !Error {
+        if unix_ms > MAX_UNIX_MS {
+            throw .length("timestamp " + unix_ms + " exceeds 48-bit maximum")
+        }
+        let now = unix_ms
+        let counter: uint = 0
+        let rand_b: [u8 x 8] = @undefined
+
+        if !this.has_state || now > this.last_ms {
+            let rand10: [u8 x 10] = @undefined
+            crypto.random_bytes_in(&rand10)
+            counter = ((rand10[0].to(uint) << 8) | rand10[1].to(uint)) & 0x07ff
+            let i: uint = 0
+            while i < 8 {
+                rand_b[i] = rand10[2 + i]
+                i++
+            }
+        } else {
+            now = this.last_ms
+            counter = this.last_counter + 1
+            if counter > 0xfff {
+                if this.overflow == OverflowMode.error {
+                    throw .overflow("UUIDv7 12-bit monotonic counter overflow at ms " + now)
+                }
+                if now >= MAX_UNIX_MS {
+                    throw .overflow("UUIDv7 timestamp overflow past MAX_UNIX_MS")
+                }
+                now++
+                counter = 0
+            }
+            crypto.random_bytes_in(&rand_b)
+        }
+        this.last_ms = now
+        this.last_counter = counter
+        this.has_state = true
+        return build_v7(now, counter, &rand_b, 0)
+    }
+
+    /// Fills `out` with strictly monotonic version 7 UUIDs using chunked OS entropy reads.
+    + fn fill(out: local mut &[Uuid]) uint !Error {
+        if out.length == 0 : return 0
+        let written: uint = 0
+        while written < out.length {
+            let take = out.length - written
+            if take > 64 : take = 64
+            let n = this.fill_chunk(out.view(written, take), time.unix_ms()) !>
+            written += n
+        }
+        return written
+    }
+
+    /// Fills `out` with strictly monotonic version 7 UUIDs at an explicit `unix_ms` timestamp.
+    + fn fill_at(out: local mut &[Uuid], unix_ms: uint) uint !Error {
+        if unix_ms > MAX_UNIX_MS {
+            throw .length("timestamp " + unix_ms + " exceeds 48-bit maximum")
+        }
+        if out.length == 0 : return 0
+        let written: uint = 0
+        while written < out.length {
+            let take = out.length - written
+            if take > 64 : take = 64
+            let n = this.fill_chunk(out.view(written, take), unix_ms) !>
+            written += n
+        }
+        return written
+    }
+
+    fn fill_chunk(out: local mut &[Uuid], chunk_ms: uint) uint !Error {
+        if chunk_ms > MAX_UNIX_MS {
+            throw .length("timestamp " + chunk_ms + " exceeds 48-bit maximum")
+        }
+        let take = out.length
+        let rand_buf: [u8 x 514] = @undefined
+        let rview: local mut &[u8] = &rand_buf
+        let need_seed = !this.has_state || chunk_ms > this.last_ms
+        let need = take * 8 + (need_seed ? 2 : 0)
+        crypto.random_bytes_in(rview.view(0, need))
+        let rpos: uint = 0
+        let j: uint = 0
+        while j < take {
+            let ms = this.last_ms
+            let counter: uint = 0
+            if j == 0 && need_seed {
+                ms = chunk_ms
+                counter = ((rand_buf[0].to(uint) << 8) | rand_buf[1].to(uint)) & 0x07ff
+                rpos = 2
+            } else {
+                counter = this.last_counter + 1
+                if counter > 0xfff {
+                    if this.overflow == OverflowMode.error {
+                        throw .overflow("UUIDv7 12-bit monotonic counter overflow at ms " + ms)
+                    }
+                    if ms >= MAX_UNIX_MS {
+                        throw .overflow("UUIDv7 timestamp overflow past MAX_UNIX_MS")
+                    }
+                    ms++
+                    counter = 0
+                }
+            }
+            this.last_ms = ms
+            this.last_counter = counter
+            this.has_state = true
+            out[j] = build_v7(ms, counter, &rand_buf, rpos)
+            rpos += 8
+            j++
+        }
+        return take
+    }
+}
 
 /// Returns a random id: version 4, 122 bits from the system's random source.
 ///
@@ -54,8 +212,7 @@ global last_counter: uint (0)
     let counter: uint = 0
     let rand_b: [u8 x 8] = @undefined
 
-    if now > last_ms {
-        // Seed the 12-bit rand_a counter with 11 random bits (MSB = 0) per RFC 9562 §6.2
+    if !v7_has_state || now > last_ms {
         let rand10: [u8 x 10] = @undefined
         crypto.random_bytes_in(&rand10)
         counter = ((rand10[0].to(uint) << 8) | rand10[1].to(uint)) & 0x07ff
@@ -65,18 +222,17 @@ global last_counter: uint (0)
             i++
         }
     } else {
-        // The same millisecond, or the clock went backwards: keep the order rather than the time
         now = last_ms
         counter = last_counter + 1
-        // Twelve bits; a millisecond that runs out of them borrows the next one
         if counter > 0xfff {
-            now++
+            if now < MAX_UNIX_MS : now++
             counter = 0
         }
         crypto.random_bytes_in(&rand_b)
     }
     last_ms = now
     last_counter = counter
+    v7_has_state = true
 
     return build_v7(now, counter, &rand_b, 0)
 }
@@ -92,7 +248,7 @@ global last_counter: uint (0)
         let take = out.length - written
         if take > 64 : take = 64
         let chunk_ms = time.unix_ms()
-        let need_seed = chunk_ms > last_ms
+        let need_seed = !v7_has_state || chunk_ms > last_ms
         let need = take * 8 + (need_seed ? 2 : 0)
         crypto.random_bytes_in(rview.view(0, need))
         let rpos: uint = 0
@@ -107,12 +263,13 @@ global last_counter: uint (0)
             } else {
                 counter = last_counter + 1
                 if counter > 0xfff {
-                    ms++
+                    if ms < MAX_UNIX_MS : ms++
                     counter = 0
                 }
             }
             last_ms = ms
             last_counter = counter
+            v7_has_state = true
             out[written++] = build_v7(ms, counter, &rand_buf, rpos)
             rpos += 8
             j++
@@ -190,13 +347,12 @@ global last_counter: uint (0)
 
 /// Returns the id a name has inside a namespace: version 5, the SHA-1 of the two.
 ///
-/// The same namespace and name always give the same id, on every machine, which is what makes
-/// it useful for ids that have to be derived rather than stored.
+/// Accepts `String` or any `local &[u8]` slice without copying.
 ///
 /// ```valk
 /// let id = uuid.v5(uuid.NAMESPACE_URL, "https://valk-lang.dev")
 /// ```
-+ fn v5(namespace: Uuid, name: String) Uuid {
++ fn v5(namespace: Uuid, name: local &[u8]) Uuid {
     return v5_bytes(namespace, name)
 }
 
@@ -220,8 +376,9 @@ global last_counter: uint (0)
 
 /// Returns the id a name has inside a namespace, using MD5: version 3.
 ///
+/// Accepts `String` or any `local &[u8]` slice without copying.
 /// `v5` is the one to use; this is here for ids that were made that way before.
-+ fn v3(namespace: Uuid, name: String) Uuid {
++ fn v3(namespace: Uuid, name: local &[u8]) Uuid {
     return v3_bytes(namespace, name)
 }
 
@@ -257,6 +414,7 @@ global last_counter: uint (0)
 + fn v4_string() String {
     return v4().to_string()
 }
+
 /// Returns a time-ordered id as text.
 + fn v7_string() String {
     return v7().to_string()
@@ -285,8 +443,6 @@ fn build_v7(unix_ms: uint, counter: uint, rand_buf: local &[u8], rand_offset: ui
     return with_version(id, 7)
 }
 
-// The version digit and the two variant bits, which say the id follows the standard. A `Uuid`
-// is a struct, so this returns the id rather than changing the caller's copy of it.
 fn with_version(id: Uuid, version: u8) Uuid {
     id.bytes[6] = (id.bytes[6] & 0x0f) | (version << 4)
     id.bytes[8] = (id.bytes[8] & 0x3f) | 0x80
