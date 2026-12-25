@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-uuid
 
 ## Quick start
 
-```rust
+```v
 use uuid
 
 let id = uuid.v7()                       // time-ordered, ideal for primary keys
@@ -81,7 +81,7 @@ Exported sizing constants: `UUID_BYTES_LENGTH` (16), `UUID_STRING_LENGTH` (36), 
 
 **JSON & SQL:** Both `Uuid` and `Ulid` implement `to_json_string()`, `from_json_value_auto`, and `from_sql_value`:
 
-```rust
+```v
 class Event {
     id: uuid.Uuid
     trace_id: uuid.Ulid
