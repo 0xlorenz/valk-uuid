@@ -2,7 +2,7 @@
 
 Generate, parse, and stream RFC 9562 UUIDs and monotonic ULIDs in pure Valk — zero allocations, zero `@unsafe`, and built-in JSON & SQL hooks.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
